@@ -2,6 +2,114 @@
 
 All notable changes to this project are listed here, newest first, in the plain style of Keep a Changelog.
 
+## 1.7.3 (2026-12-08)
+
+Gorelo published contract `533e6ec8e09e` on 2026-12-08: 172 operations (170 before) and 439 schemas (435). Everything below follows the
+published spec and its texts only, except that the paging of the two agent lists was read live on 2026-12-08 (`docs/api-probes/2026-12-08-agent-paging.md`: whole list, page, next page without overlap and `query` all behaved as the spec says). The two contact tag writes were not probed (a tag cannot be deleted), so they are unverified against production.
+The server goes from 163 to 165 tools.
+
+### Added
+
+- `create_contact_tag` (core, write; `POST /v1/contacts/tags`): `name` (required, at most 250 characters), `description` (at most 250)
+  and `raise_ticket_priority_id` (1 Urgent, 2 High, 3 Normal, 4 Low; omitted means none). It reads the tag back from
+  `GET /v1/contacts/tags` and checks the name, description and priority against what it sent (a difference is a write-unconfirmed
+  error; a read-back that fails returns `{Id, warning}`). A name already used is a 409 and the error names the existing tag's Id. The
+  text says that a contact tag cannot be deleted through this server or the API (there is no delete operation), so test tags
+  should not be created casually, and that the priority applies when a ticket is created and when its main contact changes to a contact with the tag, and never lowers one.
+- `update_contact_tag` (core, write, overwrites data; `PATCH /v1/contacts/tags/{tagId}`): `name`, `description`,
+  `raise_ticket_priority_id` and `clear_fields` (`description` and `raise_ticket_priority_id` clear with null; the name cannot be
+  cleared). An omitted field keeps its value; nothing to change is refused before any request. The tag list is read before and after the
+  write, and the answer is checked against what was sent and what the tag held before. A built-in tag is a 409, an unknown id a 404 and
+  a name used by another tag a 400 on `name`.
+- `list_agent_apps` and `list_agent_patches` take `query`, `page_size` and `cursor` (patches also `exclude_definition_updates`). Gorelo
+  now pages them on request: the whole list still comes back unless `page_size` or `cursor` is sent, and the default call is unchanged
+  (no `PageSize` or `Cursor` goes out, the answer is Gorelo's object). With a page the result keeps `LastScannedOn` and `Items` and
+  adds `has_more`, `next_cursor`, `total_count` and `page_size`; `cursor` goes with the same `agent_id` and filters. A 400 names
+  `query`, `page_size` or `cursor`. `gorelo_client.py` is unchanged: the two tools read the envelope through `request()`.
+
+### Changed
+
+- `list_contact_tags` says its rows now also hold `RaiseTicketPriorityId` (and `CreatedOn` and `UpdatedOn`); it used to say
+  "Id, Name and Description".
+- `update_ticket` says that a new `client_id` is also refused (409) when the ticket has a product charge that draws on Gorelo inventory
+  of the old client's own items (change the client in Gorelo).
+- `create_product_charge`, `update_product_charge` and `delete_product_charge` say that an item tracked in Gorelo inventory cannot
+  be charged here and that a charge that is an inventory line cannot be changed or removed here (409): do it in Gorelo.
+- Spec baseline refreshed to the 2026-12-08 contract (`spec/spec_index.json`, `backups/swagger-20261208-210926.json`, the diff in
+  `docs/spec-diff-20261204-to-20261208.md`). The tool list budgets of the tests grew with the new tools.
+
+## 1.7.2 (2026-12-04)
+
+Gorelo changed `PATCH /v1/contacts/{contactId}` on 2026-12-04 from a full-body command into a partial update (contract
+`46a5742d3069`, 170 operations; probed live the same day on a throwaway contact).
+No tool or parameter was added or removed: the server stays at 163 tools.
+
+Until this release is deployed, `clear_fields` of `update_contact` in 1.7.0 (and 1.7.1) does not clear: those versions clear a
+field by leaving it out, which Gorelo now answers by keeping it (read from the probes; the old code was not run against it).
+
+### Changed
+
+- `update_contact` sends only what you change, and never `ClientId`. It still reads the contact first. It has no `client_id`
+  parameter: per the published text a different client would deactivate the contact and create a new one with a new Id (not
+  probed).
+- `clear_fields` sends an explicit null. Clearing a phone also sends null for its region code (Gorelo keeps the code
+  otherwise), and the `note` of the result names a stored code that was cleared that way.
+- Refused after the read and before any write: clearing a region code while the phone stays, ending with a phone that has no
+  region code, and a region code for a contact that would have no such phone. A phone pair the call does not touch is no
+  longer looked at, so the workaround that dropped a stored region code with no phone is gone.
+- The answer of the update is checked: the Id; the cleared fields; the sent values (names, job title, department, time zone
+  and description apart from surrounding whitespace, `primary_email` also apart from case, `location_id`; a sent phone or
+  region code only has to be filled); `tag_ids`; `secondary_email` against `Alias`; and every other field of the contact the
+  call did not change, its tags and secondary emails included. A difference is a write-unconfirmed error that gives the
+  previous values; those values are kept out of the server journal.
+- A 400 that asks for `ClientId` or another formerly required field says the old full-update contract is back and that
+  nothing was written. For a temporary contact (no client) Gorelo's own error is passed on instead, saying so.
+- The texts say that the secondary emails are the contact's `Alias` (comma-separated), so to add one you read `get_contact`
+  and send the complete list. They used to say that the API could not show them.
+- Texts after the other description changes of the same spec: a client location's state is the 2-letter code for the United
+  States and Canada; moving a Closed ticket to another client is refused (409); an unread ticket with a contact also starts
+  the account's "Ticket is unread" automation rules; attachment download links are valid for one hour.
+- The live harness comments and its offline fake follow the partial update, and its `contact_tags` area now fails when an
+  update that names no `tag_ids` drops the tags (it used to record a note). The guard is unchanged.
+
+## 1.7.1 (2026-11-14)
+
+A wording release after Gorelo's release notes of 2026-11-13 (published text, not measured here), plus a security upgrade of the
+dependencies (see "Security" below; 2026-11-15). Gorelo's API description is
+unchanged (170 operations), and there is no new or removed tool and no new parameter: the server stays at 163 tools, 145 regular
+and 18 gated (100 by default, 114 with the gated switch).
+
+### Changed
+
+- Ticket texts name the labels the Gorelo app now shows, as far as the release notes give them: `awaiting_client` of
+  `search_tickets` and the `IsWaitingOnThem` field text of `list_tickets` name "Waiting on them", and `unread_only` says that the
+  notes rename the app label Unread to "Waiting on us". The pairing of the `IsUnread` field with "Waiting on us" comes from the
+  wording of the notes and was not measured, so the text says so: Gorelo's field text for `IsUnread` is still "currently unread". No
+  parameter or filter changed.
+- `archive_document` says that, by the release notes, the Gorelo app can now delete a document (it goes to the app's Recycle Bin, where it can be
+  restored), while documents still cannot be deleted through this server because the API has no such operation.
+- The release notes also list two API fixes (ids starting with "db" answering 404; product numbering and reordering on contracts
+  created through the API). No workaround existed, so nothing was removed. See section 36 of `docs/API-OBSERVED-BEHAVIOR.md`.
+- The new Gorelo web UI becomes the default on 2026-11-20 (the classic UI is switched off on 2026-12-11). This server holds no link
+  to the web app, so nothing changes for it.
+
+### Security
+
+- Dependencies upgraded after a vulnerability audit (pip-audit, 2026-11-15). The pinned set of 1.7.0 had 74 known advisories in
+  12 packages (among them `fastmcp`, `mcp`, `starlette`, `python-multipart`, `authlib`, `pyjwt` and `cryptography`); the new
+  lock has none. `fastmcp[auth]` goes from 3.2.4 to 3.4.11 and `mcp` from 1.27.0 to 1.30.0, staying on the same major versions;
+  the rest moved with `uv lock --upgrade` (for example `starlette` 1.10.0, `python-multipart` 0.0.33, `authlib` 1.9.6, `pyjwt`
+  2.15.1, `cryptography` 50.0.2). `python-dotenv` goes to 1.2.4.
+- The login gate is checked against the new framework and now starts only on `fastmcp` 3.4.x and `mcp` 1.30.x.
+- The log filter covers the new way FastMCP 3.4 logs a rejected call (a WARNING that lists pydantic errors with the values the
+  caller sent): the values are replaced by the locations and types of the errors, as before.
+- Idle MCP sessions are still freed after six hours: FastMCP 3.4 builds its session manager under a new name, and the gate now
+  sets the limit there (mcp 1.30 alone would free them after 30 minutes).
+- A request to `/mcp` is now capped at 16 MiB. mcp 1.30 brings a 4 MiB default, which would refuse an attachment above about
+  3 MB; the cap fits the 10 MB that `upload_attachment` accepts. Before, `/mcp` had no cap at all.
+- python-multipart 0.0.33 no longer reads a malformed content type such as `multipart/form-data=; boundary=x` as a form; the
+  form guard of `/token` and `/revoke` agrees with it, and such a request gets the handler's own answer, never a 500.
+
 ## 1.7.0 (2026-11-09)
 
 Makes the tools cheaper for the model to use and the server easier to check. Gorelo's API description is unchanged (170

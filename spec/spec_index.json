@@ -1,6 +1,6 @@
 {
- "contract_sha256": "b0850edb962d5c6ad070f9bbdbccf51a9390493d4f09848fd37edbe5637b539b",
- "op_count": 170,
+ "contract_sha256": "533e6ec8e09ebb7f8abc8f3f43b65eeb31d67b12513da0a675a6ad6e83482a10",
+ "op_count": 172,
  "openapi": "3.0.4",
  "ops": {
   "DELETE /v1/api-keys/{apiKeyId}": {
@@ -884,8 +884,8 @@
    "body": null,
    "method": "GET",
    "operation_id": "get_v1_assets_agents_agentAssetId_apps",
-   "page_size_rule": null,
-   "paged": false,
+   "page_size_rule": "unknown",
+   "paged": true,
    "path": "/v1/assets/agents/{agentAssetId}/apps",
    "path_params": {
     "agentAssetId": {
@@ -893,7 +893,21 @@
      "type": "string"
     }
    },
-   "query_params": {},
+   "query_params": {
+    "Cursor": {
+     "required": false,
+     "type": "string"
+    },
+    "PageSize": {
+     "format": "int32",
+     "required": false,
+     "type": "integer"
+    },
+    "Query": {
+     "required": false,
+     "type": "string"
+    }
+   },
    "response": {
     "data": "AgentAppListModel",
     "kind": "envelope",
@@ -901,6 +915,7 @@
    },
    "status_codes": [
     "200",
+    "400",
     "401",
     "404",
     "500"
@@ -936,8 +951,8 @@
    "body": null,
    "method": "GET",
    "operation_id": "get_v1_assets_agents_agentAssetId_patches",
-   "page_size_rule": null,
-   "paged": false,
+   "page_size_rule": "unknown",
+   "paged": true,
    "path": "/v1/assets/agents/{agentAssetId}/patches",
    "path_params": {
     "agentAssetId": {
@@ -945,7 +960,26 @@
      "type": "string"
     }
    },
-   "query_params": {},
+   "query_params": {
+    "Cursor": {
+     "required": false,
+     "type": "string"
+    },
+    "ExcludeDefinitionUpdates": {
+     "default": false,
+     "required": false,
+     "type": "boolean"
+    },
+    "PageSize": {
+     "format": "int32",
+     "required": false,
+     "type": "integer"
+    },
+    "Query": {
+     "required": false,
+     "type": "string"
+    }
+   },
    "response": {
     "data": "AgentPatchListModel",
     "kind": "envelope",
@@ -953,6 +987,7 @@
    },
    "status_codes": [
     "200",
+    "400",
     "401",
     "404",
     "500"
@@ -4620,35 +4655,80 @@
     "500"
    ]
   },
+  "PATCH /v1/contacts/tags/{tagId}": {
+   "body": {
+    "content_type": "application/json-patch+json",
+    "fields": {
+     "Description": {
+      "nullable": true,
+      "type": "string"
+     },
+     "Name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "RaiseTicketPriorityId": {
+      "format": "int32",
+      "nullable": true,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "schema": "UpdateContactTagCommand"
+   },
+   "method": "PATCH",
+   "operation_id": "patch_v1_contacts_tags_tagId",
+   "page_size_rule": null,
+   "paged": false,
+   "path": "/v1/contacts/tags/{tagId}",
+   "path_params": {
+    "tagId": {
+     "format": "int64",
+     "type": "integer"
+    }
+   },
+   "query_params": {},
+   "response": {
+    "data": "ContactTagResult",
+    "kind": "envelope",
+    "schema": "ContactTagResultBaseResponse"
+   },
+   "status_codes": [
+    "200",
+    "400",
+    "401",
+    "404",
+    "409",
+    "500"
+   ]
+  },
   "PATCH /v1/contacts/{contactId}": {
    "body": {
     "content_type": "application/json-patch+json",
     "fields": {
      "ClientId": {
       "format": "int64",
-      "nullable": false,
+      "nullable": true,
       "type": "integer"
      },
      "Department": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "Description": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "FirstName": {
-      "min_length": 1,
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "JobTitle": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "LastName": {
-      "min_length": 1,
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "LocationId": {
@@ -4657,24 +4737,23 @@
       "type": "integer"
      },
      "MobilePhone": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "MobilePhoneCountryCode": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "OfficePhone": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "OfficePhoneCountryCode": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "PrimaryEmail": {
-      "min_length": 1,
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      },
      "SecondaryEmail": {
@@ -4693,16 +4772,11 @@
       "type": "array"
      },
      "TimeZone": {
-      "nullable": false,
+      "nullable": true,
       "type": "string"
      }
     },
-    "required": [
-     "ClientId",
-     "FirstName",
-     "LastName",
-     "PrimaryEmail"
-    ],
+    "required": [],
     "schema": "UpdateContactCommand"
    },
    "method": "PATCH",
@@ -5774,6 +5848,7 @@
     "400",
     "401",
     "404",
+    "409",
     "500"
    ]
   },
@@ -6562,6 +6637,47 @@
     "data": "ContactResponse",
     "kind": "envelope",
     "schema": "ContactResponseBaseResponse"
+   },
+   "status_codes": [
+    "200",
+    "400",
+    "401",
+    "409",
+    "500"
+   ]
+  },
+  "POST /v1/contacts/tags": {
+   "body": {
+    "content_type": "application/json-patch+json",
+    "fields": {
+     "Description": {
+      "nullable": true,
+      "type": "string"
+     },
+     "Name": {
+      "nullable": true,
+      "type": "string"
+     },
+     "RaiseTicketPriorityId": {
+      "format": "int32",
+      "nullable": true,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "schema": "CreateContactTagCommand"
+   },
+   "method": "POST",
+   "operation_id": "post_v1_contacts_tags",
+   "page_size_rule": null,
+   "paged": false,
+   "path": "/v1/contacts/tags",
+   "path_params": {},
+   "query_params": {},
+   "response": {
+    "data": "ContactTagResult",
+    "kind": "envelope",
+    "schema": "ContactTagResultBaseResponse"
    },
    "status_codes": [
     "200",
@@ -8278,9 +8394,9 @@
      "type": null
     },
     "DataContext": {
-     "additional_properties": false,
-     "nullable": true,
-     "type": "object"
+     "nullable": false,
+     "ref": "PaginationDataContext",
+     "type": null
     },
     "IsSuccess": {
      "nullable": false,
@@ -9080,9 +9196,9 @@
      "type": null
     },
     "DataContext": {
-     "additional_properties": false,
-     "nullable": true,
-     "type": "object"
+     "nullable": false,
+     "ref": "PaginationDataContext",
+     "type": null
     },
     "IsSuccess": {
      "nullable": false,
@@ -11223,6 +11339,11 @@
      "nullable": false,
      "type": "string"
     },
+    "RaiseTicketPriorityId": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    },
     "UpdatedOn": {
      "format": "date-time",
      "nullable": true,
@@ -11242,6 +11363,52 @@
      },
      "nullable": true,
      "type": "array"
+    },
+    "DataContext": {
+     "additional_properties": false,
+     "nullable": true,
+     "type": "object"
+    },
+    "IsSuccess": {
+     "nullable": false,
+     "type": "boolean"
+    },
+    "Notifications": {
+     "items": {
+      "ref": "Error",
+      "type": null
+     },
+     "nullable": false,
+     "type": "array"
+    },
+    "StatusCode": {
+     "nullable": false,
+     "ref": "HttpStatusCode",
+     "type": null
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "ContactTagResult": {
+   "additional_properties": false,
+   "fields": {
+    "Id": {
+     "format": "int64",
+     "nullable": false,
+     "type": "integer"
+    }
+   },
+   "required": [],
+   "type": "object"
+  },
+  "ContactTagResultBaseResponse": {
+   "additional_properties": false,
+   "fields": {
+    "Data": {
+     "nullable": false,
+     "ref": "ContactTagResult",
+     "type": null
     },
     "DataContext": {
      "additional_properties": false,
@@ -12590,6 +12757,26 @@
     "LastName",
     "PrimaryEmail"
    ],
+   "type": "object"
+  },
+  "CreateContactTagCommand": {
+   "additional_properties": false,
+   "fields": {
+    "Description": {
+     "nullable": true,
+     "type": "string"
+    },
+    "Name": {
+     "nullable": true,
+     "type": "string"
+    },
+    "RaiseTicketPriorityId": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    }
+   },
+   "required": [],
    "type": "object"
   },
   "CreateContractCommand": {
@@ -22877,29 +23064,27 @@
    "fields": {
     "ClientId": {
      "format": "int64",
-     "nullable": false,
+     "nullable": true,
      "type": "integer"
     },
     "Department": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "Description": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "FirstName": {
-     "min_length": 1,
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "JobTitle": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "LastName": {
-     "min_length": 1,
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "LocationId": {
@@ -22908,24 +23093,23 @@
      "type": "integer"
     },
     "MobilePhone": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "MobilePhoneCountryCode": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "OfficePhone": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "OfficePhoneCountryCode": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "PrimaryEmail": {
-     "min_length": 1,
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     },
     "SecondaryEmail": {
@@ -22944,16 +23128,31 @@
      "type": "array"
     },
     "TimeZone": {
-     "nullable": false,
+     "nullable": true,
      "type": "string"
     }
    },
-   "required": [
-    "ClientId",
-    "FirstName",
-    "LastName",
-    "PrimaryEmail"
-   ],
+   "required": [],
+   "type": "object"
+  },
+  "UpdateContactTagCommand": {
+   "additional_properties": false,
+   "fields": {
+    "Description": {
+     "nullable": true,
+     "type": "string"
+    },
+    "Name": {
+     "nullable": true,
+     "type": "string"
+    },
+    "RaiseTicketPriorityId": {
+     "format": "int32",
+     "nullable": true,
+     "type": "integer"
+    }
+   },
+   "required": [],
    "type": "object"
   },
   "UpdateContractCommand": {
@@ -24856,6 +25055,6 @@
    "type": "apiKey"
   }
  },
- "sha256": "f962f35a4e8f431efc39ecc5c9f14934d95e4c6139b6c08a764a425cba00ec8b",
+ "sha256": "9c04861996f53779bea54a4483080409c0394609371047d7fe84967434e6edad",
  "source": "https://api.usw.gorelo.io/swagger/v1/swagger.json"
 }

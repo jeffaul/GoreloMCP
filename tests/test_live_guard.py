@@ -2709,7 +2709,7 @@ async def test_a_tool_call_that_would_change_test_client_is_stopped_before_a_req
 
 
 def contact_record(ident, **extra):
-    """A contact as GET /v1/contacts/{contactId} returns it: every field update_contact copies, plus the read-only ones."""
+    """A contact as GET /v1/contacts/{contactId} returns it: the command fields plus the read-only ones."""
     record = {
         "Id": ident, "FirstName": "MCPTEST", "LastName": "Contact", "ClientId": TEST_CLIENT, "LocationId": None,
         "PrimaryEmail": "mcptest-20991002101500@example.invalid", "MobilePhone": "5555550142", "MobilePhoneCountryCode": "US",
@@ -2730,8 +2730,8 @@ async def test_a_tool_call_for_the_run_contact_goes_through_the_guard(server_fac
     assert [(r.method, r.path) for r in mock_gorelo.requests] == [
         ("GET", f"/v1/contacts/{RUN_CONTACT}"), ("PATCH", f"/v1/contacts/{RUN_CONTACT}")
     ]
-    sent = mock_gorelo.requests[1].json  # the id is in the path only; the body is the whole contact on the test client
-    assert "ContactId" not in sent and sent["ClientId"] == TEST_CLIENT and sent["JobTitle"] == "Tester"
+    sent = mock_gorelo.requests[1].json  # the id is in the path only; the body holds only the change (no ClientId)
+    assert sent == {"JobTitle": "Tester"}
     assert not guard.tripped and guard.allowed_count == 2
 
 
@@ -3026,6 +3026,7 @@ def test_every_create_operation_is_known_to_require_intents():
     posts = {key for key in WRITE_OPS if key.startswith("POST ")}
     assert posts - set(_CREATES) == {
         "POST /v1/alerts", "POST /v1/api-keys", "POST /v1/forms/{formId}/submission-links", "POST /v1/payments",
+        "POST /v1/contacts/tags",  # never allowed: a contact tag cannot be deleted
         # a related-items POST adds links to a document and a version restore changes which version is current: neither makes a record
         # the harness has to find again, so neither needs an intent (the two creates of the documents are in _CREATES)
         "POST /v1/documents/{documentId}/related-items", "POST /v1/documents/{documentId}/versions/{versionId}/restore",
@@ -3073,6 +3074,8 @@ NEVER_OPS = {
     "POST /v1/payments",
     "DELETE /v1/payments/{paymentId}",
     "PATCH /v1/assets/agents/{agentAssetId}",
+    "POST /v1/contacts/tags",  # a contact tag cannot be deleted, so the harness never creates or renames one (1.7.3)
+    "PATCH /v1/contacts/tags/{tagId}",
 }
 # a GET that is not a plain read: write mode lets it through only for a run-created invoice
 CONDITIONAL_GETS = {"GET /v1/invoices/{invoiceId}/pdf"}

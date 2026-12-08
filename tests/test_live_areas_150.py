@@ -1089,17 +1089,14 @@ async def test_contact_tags_set_kept_and_cleared_and_the_note_says_what_it_prove
     assert fake.leftovers() == [] and record_of(report, "contact").cleaned
 
 
-async def test_contact_tags_a_gorelo_that_drops_the_tags_on_an_omitted_tag_ids_is_a_loud_note_not_a_failure(run):
+async def test_contact_tags_a_gorelo_that_drops_the_tags_on_an_omitted_tag_ids_fails_the_area(run):
     fake = Fake150(omitted_tags_kept=False)
     report = await run_area(run, fake, "contact_tags")
-    assert report.ok and results(report)["contact_tags"].status == "pass"  # the finding is what the run was made to get
+    found = results(report)["contact_tags"]
+    assert found.status == "FAIL" and "tag_ids was not in this call but TagIds differ" in found.detail
     patches = [r.json for r in fake.mock.requests if r.method == "PATCH"]
-    assert [p.get("TagIds", "omitted") for p in patches] == [[31], "omitted", []]
-    note = " ".join(results(report)["contact_tags"].notes)
-    assert (
-        "Gorelo did NOT keep the tags (the update answered TagIds [] and get_contact read []), so omitting TagIds does not leave them unchanged"
-    ) in note
-    assert "Gorelo KEPT" not in note
+    assert [p.get("TagIds", "omitted") for p in patches] == [[31], "omitted"]
+    assert not any("Gorelo KEPT" in note for note in found.notes)
     assert fake.leftovers() == [] and record_of(report, "contact").cleaned
 
 

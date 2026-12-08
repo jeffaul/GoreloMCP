@@ -10,14 +10,19 @@ File format, version 2. Version 1, which earlier versions wrote, is the same fil
 
     {
       "version": 2,                                                    (new)
-      "clients":        {client_id: OAuthClientInformationFull as JSON},
-      "access_tokens":  {token: {token, client_id, scopes, expires_at, resource}},
-      "refresh_tokens": {token: {token, client_id, scopes, expires_at}},
+      "clients":        {client_id: OAuthClientInformationFull as JSON, plus "issuer" with mcp 1.30},
+      "access_tokens":  {token: {token, client_id, scopes, expires_at, resource, plus "subject", "claims" with mcp 1.30}},
+      "refresh_tokens": {token: {token, client_id, scopes, expires_at, plus "resource", "subject" with mcp 1.30}},
       "a2r":            {access token: its refresh token},
       "r2a":            {refresh token: its access token},
       "refresh_meta":   {refresh token: {"family", "issued_at", "origin"}},   (new)
       "retired":        {sha256 hex of a rotated refresh token: {"family", "retired_at"}}   (new)
     }
+
+mcp 1.30 added fields to the framework's models, and the files it writes carry them: "issuer" on a client, "subject" and
+"claims" on an access token, "resource" and "subject" on a refresh token. They are null for the tokens this server issues (it
+sets none of them), and the 1.7.0 code ignores them: a file written by this code loads there and the other way round (the
+audit round-tripped a file both ways). The format version stays 2, because nothing about the meaning of an old key changed.
 
 Migrating version 1 to version 2 only ADDS those three keys. A token string, an expiry, a client id or a client secret is
 never changed, and the older code still loads a version 2 file because it ignores the keys it does not know

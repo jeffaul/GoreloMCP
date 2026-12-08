@@ -78,7 +78,7 @@ PATCH, that the token sits in the query string (if it sat in the path, an update
 locally), what the POST of related items answers (add_document_related_items reads the full list after it instead), and
 that a title or body change keeps the attachments of the new version (the tool checks the answer for it).
 
-Documents cannot be deleted through the API; archive_document is the closest thing. Contract 6c30770dffc0 made Gorelo's
+Documents cannot be deleted through the API; archive_document is the closest thing. Gorelo's release notes of 2026-11-13 say the app can now delete a document (it goes to the Recycle Bin, where it can be restored); that is published text, not measured, and the API description has no such operation. Contract 6c30770dffc0 made Gorelo's
 texts agree (the PATCH and the list): an archive reaches every document below it, at any depth; a restore (StatusId 1) puts
 the document at the top level and the documents below it stay archived (each one restored lands at the top level).
 list_documents updated_since: "A document never edited since it was created counts as updated at its creation time", so a new
@@ -1522,7 +1522,7 @@ async def archive_document(
     ctx: Context,
     document_id: Annotated[str, Field(description=DOCUMENT_ID_TEXT)],
 ) -> dict:
-    """Archive a document and every document below it, at any depth, and return its updated record (Status 2 Archived). Documents cannot be deleted through this server; restore_document brings one back at the TOP level, not where it was, so note ParentDocumentId from get_document first if it may have to go back.
+    """Archive a document and every document below it, at any depth, and return its updated record (Status 2 Archived). Documents cannot be deleted through this server (Gorelo says its app can now delete one, into the app's Recycle Bin); restore_document brings one back at the TOP level, not where it was, so note ParentDocumentId from get_document first if it may have to go back.
     Resolve ids first: document_id -> list_documents.
     Side effects: the document and its sub-documents leave the default list and can no longer be duplicated. Archiving is not unsharing: unshare_document turns sharing off; Gorelo does not say whether an archived document stays readable through its link or the portal.
     """

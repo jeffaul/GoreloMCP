@@ -28,7 +28,9 @@ Rules that shape the code (contract 6c30770dffc0, the descriptions of the raw sp
   costs no request. task_id is a GUID. The item is a product or bundle from GET /v1/items. What a charge is charged to and its item cannot change: remove it and add another.
 * Gorelo refuses with 409 (plain refusals, nothing is written): create on a ticket that is closed, has no client or whose
   client is on credit hold, and on a task whose project is closed or has no client; update and delete while the ticket is
-  closed, the task's project is closed, or the charge is waiting to be invoiced or has been invoiced. The tool texts say so
+  closed, the task's project is closed, or the charge is waiting to be invoiced or has been invoiced; since contract 533e6ec8e09e
+  (2026-12-08, published text only) a charge that is an inventory line (draws on Gorelo inventory) is also refused on update and
+  delete, and an item tracked in Gorelo inventory cannot be charged here on create (409): do those in Gorelo. The tool texts say so
   before the call; Gorelo's own 409 text reaches the model unchanged.
 * BillableStatusId is 1 Billable, 2 No charge, 3 Non-billable or 5 Void (the spec text of both the create and the update
   field; a time entry has no 5). create_product_charge refuses 5 (a charge created void is
@@ -289,7 +291,7 @@ async def create_product_charge(
     ] = None,
 ) -> dict:
     """Charge a catalog product or bundle to ONE ticket or ONE project task and return the created charge.
-    Give exactly one of ticket_id and task_id. It is billed to the ticket's client (the task's project's client) and shows on the timeline. Gorelo refuses (409) a ticket that is closed, has no client or whose client is on credit hold, and a task whose project is closed or has no client.
+    Give exactly one of ticket_id and task_id. It is billed to the ticket's client (the task's project's client) and shows on the timeline. Gorelo refuses (409) a ticket that is closed, has no client or whose client is on credit hold, and a task whose project is closed or has no client. An item tracked in Gorelo inventory cannot be charged here (409): add that charge in Gorelo.
     Resolve ids first: ticket_id -> list_tickets, task_id -> list_project_tasks (projects toolset), item_id -> list_items.
     Side effects: a real charge that will be invoiced; a second call charges twice. After a "did not confirm" error check list_product_charges before repeating. {Id, warning} means the charge exists: do not repeat.
     """
@@ -364,7 +366,7 @@ async def update_product_charge(
     clear_description: Annotated[StrictBool, Field(description="true removes the description. Not with description.")] = False,
 ) -> dict:
     """Change a product charge and return the updated charge. Send only what changes; send at least one field.
-    What it is charged to and its item cannot change: remove the charge (delete_product_charge, when deletes are enabled) and add another. Gorelo refuses (409) while the ticket is closed, the task's project is closed, or the charge is waiting to be invoiced or has been invoiced.
+    What it is charged to and its item cannot change: remove the charge (delete_product_charge, when deletes are enabled) and add another. Gorelo refuses (409) while the ticket is closed, the task's project is closed, or the charge is waiting to be invoiced or has been invoiced, and for a charge that is an inventory line (it draws on Gorelo inventory): change it in Gorelo.
     Resolve ids first: product_charge_id -> list_product_charges.
     Side effects: overwrites the fields given; the charge's amount and the ticket's product total change with them.
     """
@@ -416,7 +418,7 @@ async def delete_product_charge(
     confirm: Annotated[StrictBool, Field(description=CONFIRM_TEXT)] = False,
 ) -> dict:
     """Remove one product charge from its ticket or task and return {Id}.
-    Gorelo refuses (409) while the ticket is closed, the task's project is closed, or the charge is waiting to be invoiced or has been invoiced. A charge that is already removed is a 404.
+    Gorelo refuses (409) while the ticket is closed, the task's project is closed, or the charge is waiting to be invoiced or has been invoiced, and for a charge that is an inventory line (it draws on Gorelo inventory): remove it in Gorelo. A charge that is already removed is a 404.
     Side effects: the charge is no longer listed or billed, and the removal appears on the ticket's or task's timeline. No tool puts it back; charge it again with create_product_charge.
     Ask the user first; needs confirm=true.
     """

@@ -13,13 +13,13 @@ Lifespan context keys: "gorelo" (the GoreloClient), "toolsets" (sorted list of e
 "version" (version.VERSION, the version of pyproject.toml; FastMCP reports the same text in the MCP initialize result).
 Tools reach the client with tools._common.client_of(ctx).
 
-This module also holds the log filter main.py installs (install_log_value_filter): FastMCP logs a
-rejected tool call with `logger.exception`, and a pydantic ValidationError prints every offending
-argument value (`input_value=...`). The filter removes those values from the records, keeping only
-the error locations and types, so the argument values of a rejected call do not reach the journal through
-FastMCP's own error logging. It does the same for an exception that says it holds values the journal must not keep (see
-PRIVATE_LOG_ATTRIBUTE): FastMCP logs a failed tool call at ERROR with the whole exception chain, and the text
-of such an error (a custom field's previous value can be a password or a licence key) is for the model only.
+This module also holds the log filter main.py installs (install_log_value_filter). FastMCP 3.4 logs a rejected tool call as
+a WARNING whose detail is the list of pydantic error dicts, each with the offending argument under `input`, and the
+filter replaces that detail with the error locations and types (validation_summary), so the argument values of a rejected
+call do not reach the journal through FastMCP's own logging. FastMCP 3.4 logs a ToolError (what every tool of this server
+raises) with the tool name only, no exception text; an exception that is not a FastMCPError is still logged with its whole
+chain, and the filter cuts one that says it holds values the journal must not keep (see PRIVATE_LOG_ATTRIBUTE: a custom
+field's previous value can be a password or a licence key, its text is for the model only) down to that summary.
 The error text of any other failed tool call is logged as it is.
 """
 
@@ -164,6 +164,12 @@ def validation_summary(error: BaseException) -> str:
         entries = error.errors(include_url=False, include_context=False, include_input=False)  # type: ignore[attr-defined]
     except Exception:
         return "validation failed, argument values omitted"
+    return summary_of_entries(entries)
+
+
+def summary_of_entries(entries: list[Any]) -> str:
+    """The same text as validation_summary, from the list of error dicts that pydantic's `errors()` returns (only the
+    `loc` and `type` of each entry are read: `input`, `ctx` and `msg`, which can hold or echo a value, never are)."""
     parts: list[str] = []
     for entry in entries[:_SUMMARY_LIMIT]:
         # a location element is a parameter name or a list index; anything else could be a user's
@@ -177,15 +183,59 @@ def validation_summary(error: BaseException) -> str:
     return f"{len(entries)} validation error(s), argument values omitted: {'; '.join(parts)}{more}"
 
 
-class LogValueFilter(logging.Filter):
-    """Trims the records of the three cases below (see the bullets); any other record keeps its text, the error text of a failed tool call included.
+def _is_error_entry(item: Any) -> bool:
+    """True for one entry of pydantic's `errors()`: a dict with a `loc` and a `type`."""
+    return isinstance(item, dict) and "loc" in item and "type" in item
 
+
+def _scrub_argument(value: Any, depth: int = 0) -> Any:
+    """What a log argument may keep. A list of pydantic error dicts (FastMCP 3.4 logs `cause.errors(...)` of a rejected call
+    as the detail of a warning, and every entry holds the offending value under `input`) becomes the validation_summary
+    text; any other dict loses its `input` and `ctx` keys, whatever it is nested in; every other value is returned as it
+    is. Never raises on a strange value."""
+    if depth > 8:
+        return value
+    if isinstance(value, (list, tuple)):
+        if value and all(_is_error_entry(item) for item in value):
+            return summary_of_entries(list(value))
+        scrubbed = [_scrub_argument(item, depth + 1) for item in value]
+        return tuple(scrubbed) if isinstance(value, tuple) else scrubbed
+    if isinstance(value, dict):
+        if _is_error_entry(value):
+            return summary_of_entries([value])
+        return {
+            key: _scrub_argument(item, depth + 1) for key, item in value.items() if key not in _VALUE_KEYS
+        }
+    return value
+
+
+# the keys of a pydantic error dict that can hold an argument value
+_VALUE_KEYS = ("input", "ctx")
+# FastMCP logged the detail of a rejected call already formatted into the message (a list of error dicts printed with %s):
+# a message that still has this shape is cut at the list
+_PRINTED_ERROR_LIST = re.compile(r"\[\{'type': .*?'loc': .*", re.DOTALL)
+
+
+class LogValueFilter(logging.Filter):
+    """Trims the records of the cases below (see the bullets); any other record keeps its text.
+
+    FastMCP 3.4 logs a failed tool call in four ways (fastmcp/server/server.py, `Server.call_tool`): a rejected call
+    (argument validation) is a WARNING `Invalid arguments for tool %r: %s` whose detail is the list of pydantic error
+    dicts, each with the offending value under `input` and no exc_info; a FastMCPError (a ToolError, which is what every
+    tool of this server raises, see `tools._common`) is logged as `Error calling tool <name>` with no exception text at
+    all; a pydantic ValidationError that is not a rejected call is logged like the first; any other exception is
+    `logger.exception`, with the whole chain. The filter covers all of them, and does not depend on the exact wording:
+
+    * A record whose arguments hold a list of pydantic error dicts (or a dict with an `input` or `ctx` key) has them
+      replaced by the error locations and types (validation_summary), and a message already formatted with such a list is
+      cut at it.
     * A record whose exception (or one of its causes) is a pydantic ValidationError loses its exc_info
       and cached traceback text, and gets a summary of error locations and types appended to its message.
     * A record whose exception, or any exception in its cause or context chain, carries PRIVATE_LOG_ATTRIBUTE
       (an error whose text holds values the journal must not keep) loses its exc_info and cached traceback text
       in the same way, and gets that attribute, a text with no value in it, appended to its message. The
-      full text still reaches the model: only the log is cut.
+      full text still reaches the model: only the log is cut. With FastMCP 3.4 only the last branch above can still
+      carry such an exception into a record; the others keep the exception out of the log on their own.
     * Any `input_value=...` fragment left in a message is redacted.
     The filter never drops a record and never raises: a record it cannot read is replaced by a
     placeholder rather than logged as it is.
@@ -202,7 +252,21 @@ class LogValueFilter(logging.Filter):
         return True
 
     @staticmethod
+    def _scrub_args(record: logging.LogRecord) -> None:
+        args = record.args
+        if isinstance(args, tuple):
+            record.args = tuple(_scrub_argument(item) for item in args)
+        elif isinstance(args, dict):
+            record.args = {key: _scrub_argument(item) for key, item in args.items()}
+        if isinstance(record.msg, str) and not record.args:
+            match = _PRINTED_ERROR_LIST.search(record.msg)
+            if match and "'input'" in record.msg[match.start():]:
+                record.msg = f"{record.msg[:match.start()]}[validation detail omitted, argument values withheld]"
+                record.args = None
+
+    @staticmethod
     def _sanitize(record: logging.LogRecord) -> None:
+        LogValueFilter._scrub_args(record)
         private = _find_private_error(record.exc_info)
         error = None if private is not None else _find_validation_error(record.exc_info)
         try:

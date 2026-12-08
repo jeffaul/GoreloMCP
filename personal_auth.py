@@ -191,7 +191,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
                 module's own decisions use it; the framework's checks read the real clock.
 
         Raises:
-            oauth_guard.VersionGuardError: fastmcp is not 3.2.x or mcp is not 1.27.x.
+            oauth_guard.VersionGuardError: fastmcp or fastmcp-slim is not 3.4.x, or mcp is not 1.30.x.
             oauth_guard.GateError: no usable password.
             oauth_store.StateFileError: the state file or directory cannot be used (not JSON, wrong
                 shape, unknown version, not readable, locked by another process). The file is left
@@ -649,7 +649,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
         /authorize is replaced by the consent endpoint. /token, /register and /revoke keep the framework's handlers but
         get the 16 KiB body cap, for every HTTP method (the routes answer OPTIONS as well as POST, and an OPTIONS that
         carries a body is refused); /register also gets the registration limiter and the check of its body, /token and
-        /revoke the check that a multipart body can be read, and /revoke the mark that tells the token loaders they are only
+        /revoke the check that a form body (multipart or urlencoded) can be read, and /revoke the mark that tells the token loaders they are only
         looking a token up. /mcp is not one of these routes and is never
         capped. Raises oauth_guard.GateError unless the framework produced exactly one route for each of the four paths,
         and VersionGuardError or GateError if the framework version or the password is not what the gate needs: a route
@@ -693,7 +693,7 @@ class PersonalAuthProvider(InMemoryOAuthProvider):
                 app, limiter=self._registration_limiter, clock=self._now, on_refused=self._registration_refused
             )
         elif path in ("/token", "/revoke"):
-            app = oauth_guard.FormGuard(app, path=path)  # these handlers read a form: a multipart body that does not parse is a 400
+            app = oauth_guard.FormGuard(app, path=path)  # these handlers read a form: a form body (multipart or urlencoded) that does not parse is a 400
             if path == "/revoke":
                 app = oauth_guard.RevocationMark(app)
         capped = oauth_guard.BodyLimit(app, path=path, refuse=oauth_guard.json_refusal)

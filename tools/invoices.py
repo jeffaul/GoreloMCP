@@ -507,7 +507,7 @@ async def get_invoice(
     invoice_id: Annotated[str, Field(description="Id of a list_invoices row (GUID).")],
 ) -> dict:
     """Get one invoice in full: status, totals, amount due, every line and the attachments.
-    A bundle is one line and its parts are in SubItems. An attachment Url is a temporary link: use it now, never store it.
+    A bundle is one line and its parts are in SubItems. An attachment Url is a temporary link, valid for one hour: use it now, never store it.
     A Void invoice can still show AmountDue: read Status first.
     """
     data = await client_of(ctx).get_one(

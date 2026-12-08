@@ -221,6 +221,8 @@ async def test_create_task_approval_never_promises_that_creating_it_emails_nobod
 # --------------------------------------------------------------------------
 
 PAGED_LISTS = {
+    "list_agent_apps",  # 1.7.3: paged on request (contract 533e6ec8e09e)
+    "list_agent_patches",
     "list_tickets",
     "list_ticket_comments",
     "list_time_entries",
@@ -455,6 +457,8 @@ PAGED_BASE_ARGS = {
     "list_structured_document_submissions": {"structured_document_id": uid(1)},
     "list_project_comments": {"project_id": uid(1)},
     "list_project_tasks": {"project_id": uid(1)},
+    "list_agent_apps": {"agent_id": uid(1)},
+    "list_agent_patches": {"agent_id": uid(1)},
 }
 
 
@@ -477,7 +481,7 @@ async def test_every_clear_fields_parameter_lists_its_accepted_names_in_the_sche
     tools = await all_tools(server_factory)
     with_clear = {name for name, tool in tools.items() if "clear_fields" in tool.inputSchema["properties"]}
     assert with_clear == {
-        "update_agent", "update_client_location", "update_contact", "update_contract", "update_custom_asset", "update_document",
+        "update_agent", "update_client_location", "update_contact", "update_contact_tag", "update_contract", "update_custom_asset", "update_document",
         "update_invoice", "update_item", "update_project", "update_project_task", "update_ticket",
     }
     for name in sorted(with_clear):

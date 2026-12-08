@@ -54,7 +54,17 @@ TOOLS = {
     **{
         name: ([f"GET /v1/assets/agents/{{agentAssetId}}{suffix}"], ["agent_id"], ["agent_id"])
         for name, suffix in AGENT_SUB_TOOLS.items()
+        if name not in ("list_agent_apps", "list_agent_patches")
     },
+    # contract 533e6ec8e09e: the two lists take Query, PageSize and Cursor (patches also ExcludeDefinitionUpdates)
+    "list_agent_apps": (
+        ["GET /v1/assets/agents/{agentAssetId}/apps"], ["agent_id", "query", "page_size", "cursor"], ["agent_id"]
+    ),
+    "list_agent_patches": (
+        ["GET /v1/assets/agents/{agentAssetId}/patches"],
+        ["agent_id", "query", "exclude_definition_updates", "page_size", "cursor"],
+        ["agent_id"],
+    ),
     "list_asset_types": (["GET /v1/assets/types"], [], []),
     "list_policies": (["GET /v1/assets/policies"], ["os", "page_size", "cursor"], []),
     "get_policy": (["GET /v1/assets/policies/{policyId}"], ["policy_id"], ["policy_id"]),
@@ -2509,17 +2519,22 @@ def sub_path(name, n=7):
     return f"{AGENTS}/{uid(n)}{AGENT_SUB_TOOLS[name]}"
 
 
-def test_the_new_agent_reads_are_unpaged_envelopes_in_the_spec_and_say_what_the_brief_says(spec_index):
+def test_the_new_agent_reads_are_envelopes_in_the_spec_and_say_what_the_brief_says(spec_index):
     for name, suffix in AGENT_SUB_TOOLS.items():
         op = spec_index.op(f"GET /v1/assets/agents/{{agentAssetId}}{suffix}")
-        assert op.paged is False and set(op.path_placeholders) == {"agentAssetId"} and not op.query_params
+        assert set(op.path_placeholders) == {"agentAssetId"}
+        if name in ("list_agent_apps", "list_agent_patches"):  # paged since contract 533e6ec8e09e
+            assert op.paged is True
+        else:
+            assert op.paged is False and not op.query_params
     spec = next(s for s in REGISTRY.specs if s.name == "list_agent_tags")
     assert spec.field_map == {"agent_id": "agentAssetId"}
     assert "macOS" in flat(assets_module.list_agent_available_updates.__doc__)
     assert "Sizes are in bytes" in flat(assets_module.get_agent_hardware.__doc__)
     assert "list_agent_available_updates" in flat(assets_module.list_agent_patches.__doc__)
     for name in (*AGENT_SUB_TOOLS, "list_asset_types"):
-        assert len(next(s for s in REGISTRY.specs if s.name == name).fn.__doc__) < 400, name
+        limit = 700 if name in ("list_agent_apps", "list_agent_patches") else 400  # the two paged lists explain their paging
+        assert len(next(s for s in REGISTRY.specs if s.name == name).fn.__doc__) < limit, name
 
 
 @pytest.mark.parametrize("name", OBJECT_SUB_TOOLS)
@@ -3506,3 +3521,165 @@ def test_no_other_tool_text_in_this_module_names_the_gated_delete():
     for name, spec in ((s.name, s) for s in REGISTRY.specs if s.fn.__module__ == assets_module.__name__):
         if name != "delete_asset_type":
             assert "delete_asset_type" not in flat(spec.fn.__doc__ or ""), name
+
+
+# --------------------------------------------------------------------------
+# Contract 533e6ec8e09e (1.7.3): list_agent_apps and list_agent_patches take Query, PageSize and Cursor
+# (the paging was read live on 2026-12-08, docs/api-probes/2026-12-08-agent-paging.md; the offline tests follow the published text)
+# --------------------------------------------------------------------------
+
+PAGED_SUB_TOOLS = ["list_agent_apps", "list_agent_patches"]
+
+
+def page_answer(name, items, *, next_cursor=None, total=None, last_scan="2026-12-08T08:00:00Z"):
+    return envelope({"LastScannedOn": last_scan, "Items": items}, pagination(next_cursor, len(items) if total is None else total))
+
+
+def test_the_apps_and_patches_ops_are_paged_in_the_spec_and_the_tools_declare_the_new_parameters(spec_index):
+    apps = spec_index.op("GET /v1/assets/agents/{agentAssetId}/apps")
+    patches = spec_index.op("GET /v1/assets/agents/{agentAssetId}/patches")
+    assert apps.paged and patches.paged
+    assert set(apps.query_params) == {"Query", "PageSize", "Cursor"}
+    assert set(patches.query_params) == {"Query", "PageSize", "Cursor", "ExcludeDefinitionUpdates"}
+    for name, expected in (
+        ("list_agent_apps", ["agent_id", "query", "page_size", "cursor"]),
+        ("list_agent_patches", ["agent_id", "query", "exclude_definition_updates", "page_size", "cursor"]),
+    ):
+        spec = next(s for s in REGISTRY.specs if s.name == name)
+        assert [p for p in inspect.signature(spec.fn).parameters if p != "ctx"] == expected
+        assert spec.field_map["query"] == "Query" and spec.field_map["page_size"] == "PageSize"
+        assert spec.field_map["cursor"] == "Cursor" and spec.field_map["agent_id"] == "agentAssetId"
+    assert next(s for s in REGISTRY.specs if s.name == "list_agent_patches").field_map["exclude_definition_updates"] == "ExcludeDefinitionUpdates"
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_the_default_call_sends_no_query_at_all_and_returns_gorelos_object_unchanged(server, mock_gorelo, name):
+    body = SUB_BODIES[name]
+    mock_gorelo.on("GET", sub_path(name), page_answer(name, body["Items"], last_scan=body["LastScannedOn"]))
+    result = await call_tool(server, name, {"agent_id": uid(7)})
+    assert result == body  # no has_more or next_cursor: the whole list was asked for
+    assert mock_gorelo.last.query == {} and len(mock_gorelo.requests) == 1
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_page_size_is_sent_as_pagesize_and_the_result_carries_the_paging_facts(server, mock_gorelo, name):
+    mock_gorelo.on("GET", sub_path(name), page_answer(name, [{"Name": "a"}, {"Name": "b"}], next_cursor="c2", total=5))
+    result = await call_tool(server, name, {"agent_id": uid(7), "page_size": 2})
+    assert mock_gorelo.last.query == {"PageSize": "2"}
+    assert result == {
+        "LastScannedOn": "2026-12-08T08:00:00Z", "Items": [{"Name": "a"}, {"Name": "b"}],
+        "has_more": True, "next_cursor": "c2", "total_count": 5, "page_size": 2,
+    }
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_a_cursor_alone_is_sent_as_cursor_and_the_last_page_says_so(server, mock_gorelo, name):
+    mock_gorelo.on("GET", sub_path(name), page_answer(name, [{"Name": "z"}], total=5))
+    result = await call_tool(server, name, {"agent_id": uid(7), "cursor": "c2"})
+    assert mock_gorelo.last.query == {"Cursor": "c2"}
+    assert result["has_more"] is False and result["next_cursor"] is None and result["total_count"] == 5
+    assert result["page_size"] is None and result["LastScannedOn"] == "2026-12-08T08:00:00Z"
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_query_passes_through_with_and_without_a_page(server, mock_gorelo, name):
+    mock_gorelo.on("GET", sub_path(name), page_answer(name, [{"Name": "x"}]))
+    plain = await call_tool(server, name, {"agent_id": uid(7), "query": "chrome"})
+    assert mock_gorelo.last.query == {"Query": "chrome"} and "has_more" not in plain
+    await call_tool(server, name, {"agent_id": uid(7), "query": "chrome", "page_size": 50, "cursor": "c1"})
+    assert mock_gorelo.last.query == {"Query": "chrome", "PageSize": "50", "Cursor": "c1"}
+
+
+@pytest.mark.parametrize("given, sent", [(1, "1"), (500, "200"), (200, "200")])
+async def test_page_size_is_clamped_to_1_to_200(server, mock_gorelo, given, sent):
+    mock_gorelo.on("GET", sub_path("list_agent_apps"), page_answer("list_agent_apps", []))
+    result = await call_tool(server, "list_agent_apps", {"agent_id": uid(7), "page_size": given})
+    assert mock_gorelo.last.query == {"PageSize": sent} and result["page_size"] == int(sent)
+
+
+@pytest.mark.parametrize("value, sent", [(True, "true"), (False, "false")])
+async def test_exclude_definition_updates_is_sent_only_by_the_patch_list(server, mock_gorelo, value, sent):
+    mock_gorelo.on("GET", sub_path("list_agent_patches"), page_answer("list_agent_patches", [{"Title": "KB1"}]))
+    await call_tool(server, "list_agent_patches", {"agent_id": uid(7), "exclude_definition_updates": value})
+    assert mock_gorelo.last.query == {"ExcludeDefinitionUpdates": sent}
+    mock_gorelo.on("GET", sub_path("list_agent_apps"), page_answer("list_agent_apps", []))
+    text = await call_tool_error(server, "list_agent_apps", {"agent_id": uid(7), "exclude_definition_updates": value})
+    assert "exclude_definition_updates" in text
+    assert len(mock_gorelo.requests) == 1  # the apps call never reached Gorelo
+
+
+async def test_the_patch_list_sends_no_exclude_flag_by_default(server, mock_gorelo):
+    mock_gorelo.on("GET", sub_path("list_agent_patches"), page_answer("list_agent_patches", [{"Title": "KB1"}]))
+    await call_tool(server, "list_agent_patches", {"agent_id": uid(7)})
+    assert "ExcludeDefinitionUpdates" not in mock_gorelo.last.query
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+@pytest.mark.parametrize(
+    "args, found",
+    [
+        ({"query": ""}, "query"),
+        ({"query": "  "}, "query"),
+        ({"cursor": ""}, "cursor"),
+        ({"cursor": "   "}, "cursor"),
+        ({"page_size": True}, "page_size"),
+        ({"page_size": 0}, "page_size"),
+        ({"page_size": -5}, "page_size"),
+        ({"page_size": "10"}, "page_size"),
+    ],
+)
+async def test_the_paging_parameters_are_checked_before_any_request(server, mock_gorelo, name, args, found):
+    text = await call_tool_error(server, name, {"agent_id": uid(7), **args})
+    assert found in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_a_400_names_the_query_page_size_and_cursor_parameters(server, mock_gorelo, name):
+    mock_gorelo.on("GET", sub_path(name), error_envelope(400, [
+        ("070101", "Query is too long.", "Query"),
+        ("070101", "PageSize must be at most 200.", "PageSize"),
+        ("070101", "The cursor is not valid.", "Cursor"),
+    ]))
+    text = await call_tool_error(server, name, {"agent_id": uid(7), "query": "x", "page_size": 5, "cursor": "bad"})
+    assert "query: Query is too long." in text and "page_size: PageSize must be at most 200." in text
+    assert "cursor: The cursor is not valid." in text
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+@pytest.mark.parametrize(
+    "answer, found",
+    [
+        (envelope({"LastScannedOn": None, "Items": [{"Name": "a"}]}), "without DataContext.Pagination"),
+        (envelope({"Items": []}, {"HasMore": "yes"}), "HasMore"),
+        (envelope({"Items": []}, {"HasMore": True, "NextCursor": None, "TotalCount": 3}), "NextCursor"),
+        (envelope({"Items": []}, {"HasMore": False, "TotalCount": "3"}), "TotalCount"),
+    ],
+)
+async def test_a_page_answer_that_cannot_be_trusted_is_a_shape_error(server, mock_gorelo, name, answer, found):
+    mock_gorelo.on("GET", sub_path(name), answer)
+    text = await call_tool_error(server, name, {"agent_id": uid(7), "page_size": 5})
+    assert found in text
+
+
+@pytest.mark.parametrize("name", PAGED_SUB_TOOLS)
+async def test_a_page_with_no_rows_and_no_pagination_reads_as_the_end(server, mock_gorelo, name):
+    mock_gorelo.on("GET", sub_path(name), envelope({"LastScannedOn": None, "Items": []}))
+    result = await call_tool(server, name, {"agent_id": uid(7), "page_size": 5})
+    assert result["has_more"] is False and result["next_cursor"] is None and result["total_count"] is None and result["Items"] == []
+
+
+def test_the_paged_texts_say_when_a_page_is_asked_for_and_that_filters_must_not_change():
+    for name, extra in (("list_agent_apps", ""), ("list_agent_patches", "exclude_definition_updates")):
+        spec = next(s for s in REGISTRY.specs if s.name == name)
+        doc = flat(spec.fn.__doc__)
+        assert "whole list unless page_size or cursor is given" in doc and "SAME" in doc and "has_more" in doc
+        assert extra in doc
+        assert len(spec.fn.__doc__) <= 900
+
+
+@pytest.mark.parametrize("bad", ["yes", "true", 1, 0])
+async def test_exclude_definition_updates_takes_a_real_boolean_only(server, mock_gorelo, bad):
+    text = await call_tool_error(server, "list_agent_patches", {"agent_id": uid(7), "exclude_definition_updates": bad})
+    assert "exclude_definition_updates" in text
+    assert mock_gorelo.requests == []

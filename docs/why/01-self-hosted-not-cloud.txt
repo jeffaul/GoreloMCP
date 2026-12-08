@@ -16,8 +16,7 @@ WHY
     - which tools exist (toolsets, and the gated tools: delete, void, approving or creating approved invoices, contract writes and sharing a document);
     - when it updates, so that a Gorelo API change does not reach your tenant untested;
     - where logs go. The journal holds request paths with their record ids and the names of the query
-      parameters and body fields sent to Gorelo, the error text of a failed tool call (which can quote
-      what the call was given), the visitor's address, the name a client registered with, and one access
+      parameters and body fields sent to Gorelo, the name of a failed tool call (a failure the tools translate into a ToolError is logged by tool name only, with no error text, with FastMCP 3.4; any other exception is logged with its text and traceback, which can quote what the call was given), the visitor's address, the name a client registered with, and one access
       line per request with its full query string. The API key and the password are never logged (see 08).
   Using a tunnel means no inbound port is opened on the host, so there is nothing for the
   internet to scan or connect to except what the tunnel exposes.

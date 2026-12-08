@@ -1,8 +1,8 @@
 """scripts/live/write_matrix.py: the live write matrix, run offline against a stateful fake Gorelo.
 
 The fake (FakeGorelo) sits behind httpx.MockTransport and answers the envelopes the tools expect for the whole
-flow: ids are handed out and remembered, PATCH /v1/clients/{clientId} is a partial update and PATCH /v1/contacts/{contactId}
-replaces the contact (the id is in the path: the collection forms answer 405 live), a ticket's BillingOverride resets
+flow: ids are handed out and remembered, PATCH /v1/clients/{clientId} is a partial update and so is PATCH
+/v1/contacts/{contactId} (the id is in the path: the collection forms answer 405 live), a ticket's BillingOverride resets
 the parts a PATCH leaves out, a time entry can answer Reopened, projects and forms can answer the missing-scope 403.
 It also answers the way Gorelo does where the published spec is wrong: a technician
 cannot be lead or assisting and watcher of one ticket ("Technician already exists"), a maintenance window needs its
@@ -532,18 +532,27 @@ class FakeGorelo:
         return envelope(self.contacts[ident])
 
     def patch_contact(self, q):
-        """A full-body command by the id in the path: without PrimaryEmail or ClientId it is a 400, and the body has no
-        ContactId (UpdateContactCommand, contract e15cb5a18ec2)."""
+        """A partial update by the id in the path (probed live 2026-12-04): an empty body is a 400, a blank FirstName or
+        PrimaryEmail is a 400, a field left out is kept, a null keeps FirstName, LastName, PrimaryEmail, ClientId, LocationId,
+        TagIds and SecondaryEmail and clears the others, and SecondaryEmail replaces the Alias."""
         ident = int(self.part(q, 3))
         if ident not in self.contacts:
             return self.missing("contact")
-        for required in ("PrimaryEmail", "ClientId"):
-            if not q.json.get(required):
-                return error_envelope(400, [("070101", f"{required} is required.", required)])
-        # a phone, job title, department, time zone or description that the body leaves out is cleared (live, 2026-10-24); a
-        # LocationId and a SecondaryEmail that are left out are kept, which this fake does not model: nothing here reads them
-        self.contacts[ident] = self.contact_record(ident, q.json)
-        return envelope(self.contacts[ident])
+        if not q.json:
+            return error_envelope(400, [("070101", "The request must contain at least one field to update.")])
+        for name in ("FirstName", "PrimaryEmail"):
+            if q.json.get(name) == "":
+                return error_envelope(400, [("070101", f"{name} is required", name)])
+        contact = self.contacts[ident]  # changed in place: the fakes of other areas hold this dict
+        kept_on_null = ("FirstName", "LastName", "PrimaryEmail", "ClientId", "LocationId", "TagIds", "SecondaryEmail")
+        for key, value in q.json.items():
+            if value is None and key in kept_on_null:
+                continue
+            if key == "SecondaryEmail":
+                contact["Alias"] = ",".join(value) or None
+            else:
+                contact[key] = sorted(value) if key == "TagIds" else value
+        return envelope(contact)
 
     def delete_contact(self, q):
         ident = int(self.part(q, 3))
@@ -2174,12 +2183,10 @@ async def test_contacts_an_update_without_secondary_email_goes_through_with_one_
     # without a secondary-email choice, and it is not refused
     assert results(report)["contacts"].requests == 4
     assert area_ops(fake, report)["contacts"] == GOLDEN["contacts"]
-    # the id is in the path only (UpdateContactCommand has no ContactId), the body is the command and it carries no
-    # SecondaryEmail: Gorelo keeps the secondary emails that an update leaves out (live, 2026-10-24)
+    # the id is in the path only (UpdateContactCommand has no ContactId) and the body holds only the change: no ClientId, no
+    # SecondaryEmail (a partial update keeps what it is not sent)
     (patch,) = [r for r in fake.mock.requests if r.method == "PATCH"]
-    assert patch.path == "/v1/contacts/8301" and "ContactId" not in patch.json and patch.json["ClientId"] == TEST_CLIENT
-    assert {"FirstName", "LastName", "PrimaryEmail"} <= set(patch.json)
-    assert "SecondaryEmail" not in patch.json
+    assert patch.path == "/v1/contacts/8301" and patch.json == {"JobTitle": f"{RUN} title"}
     assert any("update_contact without secondary_email went through" in note for note in results(report)["contacts"].notes)
 
 
@@ -2188,13 +2195,30 @@ async def test_contacts_a_patch_that_loses_the_mobile_phone_fails_the_area_at_th
     original = fake.handlers["PATCH /v1/contacts/{contactId}"]
 
     def wipe(request):
-        request.json = {key: value for key, value in request.json.items() if not key.startswith("Mobile")}
-        return original(request)
+        answer = original(request)
+        ident = int(request.path.rsplit("/", 1)[1])
+        shown = envelope(dict(answer["Data"]))  # the answer to the update still shows the phone; the later read does not
+        fake.contacts[ident]["MobilePhone"] = None
+        return shown
 
     fake.handlers["PATCH /v1/contacts/{contactId}"] = wipe
     report = await run(fake, areas=["contacts"])
     assert results(report)["contacts"].status == "FAIL"
     assert "MobilePhone after the update" in results(report)["contacts"].detail
+
+
+async def test_contacts_an_update_answer_that_lost_the_mobile_phone_fails_the_area_at_the_update(run):
+    fake = FakeGorelo()
+    original = fake.handlers["PATCH /v1/contacts/{contactId}"]
+
+    def wipe(request):
+        fake.contacts[int(request.path.rsplit("/", 1)[1])]["MobilePhone"] = None
+        return original(request)
+
+    fake.handlers["PATCH /v1/contacts/{contactId}"] = wipe
+    report = await run(fake, areas=["contacts"])
+    assert results(report)["contacts"].status == "FAIL"
+    assert "mobile_phone was not in this call but differs" in results(report)["contacts"].detail
 
 
 async def test_tickets_billing_read_fill_keeps_the_parts_the_second_update_did_not_name(run):

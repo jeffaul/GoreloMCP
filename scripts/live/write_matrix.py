@@ -31,11 +31,11 @@ Areas, in this order (--only takes a comma separated list and keeps this order; 
                update_client its alternate name (this is the only update_client call of this area: the test client itself is
                never given a name or a status, and only the custom_properties area, with its flag, may set a custom field),
                read it back
-    contacts   create_contact (mobile phone, region US); update_contact job_title WITHOUT secondary_email (Gorelo keeps the
-               secondary emails an update leaves out, live 2026-10-24): it must go through with at least its read and exactly
-               one write (the client may send the read again after a 429, a 502, 503 or 504 or a refused connection, which
-               adds reads and no write), then check by a read that the mobile phone survived (the tool re-sends what a PATCH
-               would clear)
+    contacts   create_contact (mobile phone, region US); update_contact job_title WITHOUT secondary_email (the PATCH is a
+               partial update since 2026-12-04, so only the job title is sent): it must go through with at least its read and
+               exactly one write (the client may send the read again after a 429, a 502, 503 or 504 or a refused connection,
+               which adds reads and no write), then check by a read that the mobile phone survived (Gorelo keeps what it was
+               not sent)
     tickets    status New, type Incident, group Everyone, source Api (6) and priority Normal are resolved by name;
                create_ticket plain; create_ticket backdated and Closed (offsets in the past); get_ticket by GUID,
                number and display number; update_ticket title and the operator user as watcher (WatcherIds must read back [operator user]),
@@ -244,8 +244,8 @@ Areas, in this order (--only takes a comma separated list and keeps this order; 
     contact_tags
                list_contact_tags (the first tag), create_contact (an MCPTEST contact of the test client), update_contact tag_ids=[tag] (TagIds
                must read back [tag]), update_contact job_title WITHOUT tag_ids (update_contact sends no TagIds then, so this step tests Gorelo's
-               own omit rule, "omit to leave it unchanged": the NOTE says whether Gorelo kept the tags or not, and a Gorelo that dropped them
-               is a loud note, not a failure of the area) and update_contact tag_ids=[] (TagIds must read back []). The contact is removed by
+               own omit rule, "omit to leave it unchanged": a Gorelo that dropped them fails the area, by update_contact's check of the answer
+               or by the get_contact that follows) and update_contact tag_ids=[] (TagIds must read back []). The contact is removed by
                the cleanup. SKIPPED unless --with-contact-tags is given
     product_charges
                list_items (the first active product of nobody or of the test client), the run's plain MCPTEST ticket (made here when the
@@ -319,7 +319,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
     contacts:
         POST /v1/contacts  # create_contact
         GET /v1/contacts/{contactId}  # update_contact reads the contact first
-        PATCH /v1/contacts/{contactId}  # and sends the complete contact
+        PATCH /v1/contacts/{contactId}  # and sends only the change
         GET /v1/contacts/{contactId}  # read back: the mobile phone survived
     tickets:
         GET /v1/tickets/statuses  # lookups by name, once per run (cached for the later areas)
@@ -521,7 +521,7 @@ Live requests per area (method and spec path, in the order they are sent; the te
         GET /v1/contacts/{contactId}  # update_contact reads the contact first
         PATCH /v1/contacts/{contactId}  # tag_ids=[tag]
         GET /v1/contacts/{contactId}  # update_contact job_title without tag_ids reads the contact first
-        PATCH /v1/contacts/{contactId}  # the tool re-sends the TagIds its read returned
+        PATCH /v1/contacts/{contactId}  # only the job title: no TagIds
         GET /v1/contacts/{contactId}  # get_contact: the tags are kept
         GET /v1/contacts/{contactId}  # update_contact tag_ids=[] reads the contact first
         PATCH /v1/contacts/{contactId}
@@ -790,7 +790,8 @@ every write run (the check of run_matrix, before a manifest is made; the operato
 harness never does). Known residue per area: contracts (an archived contract stays in Gorelo; the summary ends with a reminder line);
 client_locations and client_domains (Gorelo marks a deleted one inactive: it leaves the lists but is not removed); the invoice numbers
 used up by invoice_update (two Drafts) and the approved invoice; nothing for the others. The tax probe of invoice_update and the answer of
-contact_tags to an update that names no tag_ids are recorded in the notes of the run summary.
+contact_tags to an update that names no tag_ids are recorded in the notes of the run summary (a Gorelo that drops the tags
+there fails that area).
 """
 
 from __future__ import annotations
@@ -2084,13 +2085,13 @@ async def area_contacts(m: Matrix) -> None:
             if used == 2
             else f"(one write and {reads} read request(s): the client sent a read again after a retryable answer)"
         )
-        + "; Gorelo keeps the secondary emails that an update leaves out (verified 2026-10-24), which is not read back here: no "
-        "read returns them"
+        + "; Gorelo keeps the secondary emails that an update leaves out (verified 2026-10-24 and 2026-12-04; they are the "
+        "record's Alias), which is not read back here: the area sets none"
     )
     expect("update_contact JobTitle", updated.get("JobTitle"), title)
     back = await m.tool("get_contact", contact_id=contact)
     expect("JobTitle read back", back.get("JobTitle"), title)
-    expect("MobilePhone after the update (a PATCH clears a phone it leaves out)", back.get("MobilePhone"), made.get("MobilePhone"))
+    expect("MobilePhone after the update (a partial update keeps what it was not sent)", back.get("MobilePhone"), made.get("MobilePhone"))
     expect("MobilePhoneCountryCode after the update", back.get("MobilePhoneCountryCode"), REGION)
     expect("FirstName after the update", back.get("FirstName"), run)
     expect("LastName after the update", back.get("LastName"), "Contact")
@@ -3779,8 +3780,8 @@ async def area_contact_tags(m: Matrix) -> None:
     """On an MCPTEST contact: set tag_ids, update another field WITHOUT tag_ids, then clear the tags with [].
 
     update_contact sends TagIds only when the caller gives tag_ids and never re-sends the stored tags (Gorelo's text: "omit to leave it
-    unchanged"), so the second step tests Gorelo's own omit rule. Whether Gorelo kept the tags is NOT a failure of the area either way: it is
-    the answer the run was made to get, and the note says which it was (the update's answer and a fresh get_contact are both read)."""
+    unchanged"), so the second step tests Gorelo's own omit rule. The update is partial, so a Gorelo that does not keep the tags fails the
+    area: update_contact refuses an answer whose tags differ from its read, and a fresh get_contact must show them too."""
     opt_in(m, "contact_tags")
     tags = (await m.tool("list_contact_tags")).get("items")
     tag = first_int_id(tags)
@@ -3811,20 +3812,13 @@ async def area_contact_tags(m: Matrix) -> None:
     omitted = await m.tool("update_contact", contact_id=contact, job_title=title)
     expect("update_contact JobTitle", omitted.get("JobTitle"), title)
     back = await m.tool("get_contact", contact_id=contact)
-    answered, stored = omitted.get("TagIds"), back.get("TagIds")
-    kept = answered == [tag] and stored == [tag]
+    expect("get_contact TagIds after an update that named no tag_ids", back.get("TagIds"), [tag])
     cleared = await m.tool("update_contact", contact_id=contact, tag_ids=[])
     expect("update_contact TagIds after tag_ids=[]", cleared.get("TagIds"), [])
     expect("get_contact TagIds after tag_ids=[]", (await m.tool("get_contact", contact_id=contact)).get("TagIds"), [])
     m.note(
         f"contact tags (tag {tag}) set; an update that named no tag_ids (Gorelo's omit rule, nothing re-sent): "
-        + (
-            "Gorelo KEPT the tags (omitting TagIds leaves them unchanged)"
-            if kept
-            else f"Gorelo did NOT keep the tags (the update answered TagIds {answered!r} and get_contact read {stored!r}), so omitting TagIds "
-            "does not leave them unchanged"
-        )
-        + "; then cleared with []"
+        "Gorelo KEPT the tags (omitting TagIds leaves them unchanged); then cleared with []"
     )
 
 

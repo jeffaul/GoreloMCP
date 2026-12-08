@@ -118,7 +118,9 @@ def launch(monkeypatch, tmp_path, caplog):
     monkeypatch.setattr(main_module, "PersonalAuthProvider", Recording)
     monkeypatch.setattr(main_module, "build_server", prepared_build_server)
     # main() replaces the session manager class and a FastMCP setting for the whole process: put both back after each test
-    monkeypatch.setattr(fastmcp_http, "StreamableHTTPSessionManager", fastmcp_http.StreamableHTTPSessionManager)
+    monkeypatch.setattr(
+        fastmcp_http, "FastMCPStreamableHTTPSessionManager", fastmcp_http.FastMCPStreamableHTTPSessionManager
+    )
     monkeypatch.setattr(fastmcp.settings, "check_for_updates", fastmcp.settings.check_for_updates)
     caplog.set_level(logging.INFO)
     state = types.SimpleNamespace(
@@ -558,7 +560,7 @@ def test_a_list_with_every_gated_name_starts_with_no_held_line_since_nothing_is_
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     assert len(declared) == 18 and {"create_contract", "update_contract", "delete_contact"} <= set(declared)
     ready = _start_with_list(launch, monkeypatch, declared)
-    assert ready.endswith(" destructive=True tools=163")  # 145 regular tools and the 18 gated ones
+    assert ready.endswith(" destructive=True tools=165")  # 147 regular tools and the 18 gated ones
     assert gated_lines(launch) == ["gorelo-mcp gated tools: " + ",".join(declared)]
     assert [m for m in launch.messages() if "held" in m] == []  # an empty held set logs nothing
 
@@ -569,7 +571,7 @@ def test_the_gated_list_of_1_5_0_still_starts_cleanly_and_registers_17(launch, m
     listed = [name for name in declared if name != "delete_contact"]
     assert len(listed) == 17
     ready = _start_with_list(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=162")  # 145 regular tools and the 17 gated ones listed
+    assert ready.endswith(" destructive=True tools=164")  # 147 regular tools and the 17 gated ones listed
     assert [m for m in launch.messages() if "held" in m] == []
 
 
@@ -580,7 +582,7 @@ def test_the_gated_list_of_1_5_2_starts_cleanly_registers_161_and_logs_no_held_l
     listed = [name for name in declared if name not in ("create_contract", "update_contract")]
     assert len(listed) == 16 and "delete_contact" in listed
     ready = _start_with_list(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=161")  # 145 regular tools and the 16 gated ones listed
+    assert ready.endswith(" destructive=True tools=163")  # 147 regular tools and the 16 gated ones listed
     assert gated_lines(launch) == ["gorelo-mcp gated tools: " + ",".join(listed)]
     assert [m for m in launch.messages() if "held" in m] == []
 
@@ -604,13 +606,13 @@ def test_a_list_with_held_names_starts_with_one_warning_between_the_gated_and_re
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     listed = [name for name in declared if name != "delete_contact"]
     ready = _held_list_start(launch, monkeypatch, listed)
-    assert ready.endswith(" destructive=True tools=160")  # 145 regular tools and the 15 gated ones the list names that are not held
+    assert ready.endswith(" destructive=True tools=162")  # 147 regular tools and the 15 gated ones the list names that are not held
 
 
 def test_a_held_set_with_a_list_that_names_delete_contact_registers_it_next_to_the_other_gated_tools(launch, monkeypatch):
     declared = sorted(spec.name for spec in REGISTRY.specs if spec.kind == "destructive")
     ready = _held_list_start(launch, monkeypatch, declared)
-    assert ready.endswith(" destructive=True tools=161")
+    assert ready.endswith(" destructive=True tools=163")
     assert "delete_contact" in gated_lines(launch)[0].split(": ", 1)[1].split(",")
 
 
@@ -668,7 +670,9 @@ def test_the_provider_is_built_with_the_four_arguments_main_passes(monkeypatch, 
         def run(self, **kwargs):
             seen["run"] = kwargs
 
-    monkeypatch.setattr(fastmcp_http, "StreamableHTTPSessionManager", fastmcp_http.StreamableHTTPSessionManager)  # main() swaps it
+    monkeypatch.setattr(  # main() swaps it
+        fastmcp_http, "FastMCPStreamableHTTPSessionManager", fastmcp_http.FastMCPStreamableHTTPSessionManager
+    )
     monkeypatch.setattr(fastmcp.settings, "check_for_updates", fastmcp.settings.check_for_updates)
     monkeypatch.setattr(main_module, "APP_DIR", tmp_path)
     monkeypatch.setattr(main_module, "load_dotenv", lambda *a, **k: None)
@@ -694,7 +698,7 @@ def test_main_py_and_this_file_hold_no_em_or_en_dash():
 
 
 # --------------------------------------------------------------------------
-# No request to pypi.org at start, and idle MCP sessions are freed
+# No request to pypi.org at start, and idle MCP sessions are freed and the body of /mcp is capped
 # --------------------------------------------------------------------------
 
 
@@ -713,29 +717,133 @@ def test_a_start_turns_the_fastmcp_update_check_off_so_no_request_goes_to_pypi(l
 
 
 def test_the_session_manager_gets_an_idle_timeout_in_stateful_mode_only(launch):
+    from mcp.server.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT
+
     launch.main()
-    manager = fastmcp_http.StreamableHTTPSessionManager
+    manager = fastmcp_http.FastMCPStreamableHTTPSessionManager
     app = types.SimpleNamespace()
     stateful = manager(app=app)
     assert stateful.session_idle_timeout == oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS and stateful.stateless is False
-    assert manager(app=app, session_idle_timeout=5).session_idle_timeout == 5  # an explicit value is not overridden
-    assert manager(app=app, stateless=True).session_idle_timeout is None  # mcp refuses a timeout in stateless mode
+    assert stateful.max_request_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
+    stateless = manager(app=app, stateless=True)
+    assert stateless.session_idle_timeout == DEFAULT_SESSION_IDLE_TIMEOUT  # mcp's own, unused: a stateless manager tracks no session
+    assert manager(app=app, stateless=True).max_request_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
     assert 0 < oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS <= 24 * 3600
-    oauth_guard.limit_idle_sessions(1)  # a second call sets a new limit and does not stack classes
-    assert fastmcp_http.StreamableHTTPSessionManager(app=app).session_idle_timeout == 1
-    assert fastmcp_http.StreamableHTTPSessionManager.__mro__[2] is manager.__mro__[2]
+    oauth_guard.limit_idle_sessions(1, 1000)  # a second call sets new limits and does not stack classes
+    second = fastmcp_http.FastMCPStreamableHTTPSessionManager(app=app)
+    assert second.session_idle_timeout == 1 and second.max_request_body_size == 1000
+    assert second.asgi_app.max_body_size == 1000
+    assert fastmcp_http.FastMCPStreamableHTTPSessionManager.__mro__[2] is manager.__mro__[2]
 
 
-def test_a_start_refuses_when_the_installed_mcp_cannot_limit_idle_sessions(launch, monkeypatch):
+def test_the_limits_are_not_the_default_ones_of_mcp(launch):
+    from mcp.server.streamable_http_manager import DEFAULT_SESSION_IDLE_TIMEOUT
+    from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+
+    # mcp 1.30 would free a session after 30 minutes and refuse a body over 4 MiB; this server keeps 6 hours and 16 MiB on purpose
+    assert oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS > DEFAULT_SESSION_IDLE_TIMEOUT
+    assert oauth_guard.MCP_MAX_REQUEST_BODY_BYTES == 16 * 1024 * 1024 > DEFAULT_MAX_REQUEST_BODY_SIZE
+
+
+def test_the_body_limit_of_mcp_fits_the_largest_attachment_with_margin():
+    from tools.attachments import MAX_UPLOAD_BYTES
+
+    base64_size = 4 * ((MAX_UPLOAD_BYTES + 2) // 3)  # the longest content_base64 the tool accepts, as characters
+    envelope_room = 64 * 1024  # the rest of the JSON-RPC call: method, tool name, ticket_id, file_name, content_type, ...
+    assert oauth_guard.MCP_MAX_REQUEST_BODY_BYTES >= base64_size + envelope_room
+    assert oauth_guard.MCP_MAX_REQUEST_BODY_BYTES >= base64_size + 1024 * 1024  # and a margin of at least 1 MiB on top of that
+    assert oauth_guard.MCP_MAX_REQUEST_BODY_BYTES > oauth_guard.MAX_BODY_BYTES  # not the 16 KiB of the login endpoints
+
+
+def test_a_start_refuses_when_fastmcp_no_longer_has_the_session_manager_class(launch, monkeypatch):
+    monkeypatch.delattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager")
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1 and launch.served == []
+    assert any("FastMCPStreamableHTTPSessionManager" in m and m.endswith("refusing to start") for m in launch.errors())
+
+
+def test_a_start_refuses_when_the_manager_class_is_not_built_on_mcps_session_manager(launch, monkeypatch):
     class Old:
         def __init__(self, app, event_store=None):
             pass
 
-    monkeypatch.setattr(fastmcp_http, "StreamableHTTPSessionManager", Old)
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Old)
     with pytest.raises(SystemExit) as info:
         launch.main()
     assert info.value.code == 1 and launch.served == []
-    assert any("session_idle_timeout" in m and m.endswith("refusing to start") for m in launch.errors())
+    assert any("built on mcp's session manager" in m and m.endswith("refusing to start") for m in launch.errors())
+
+
+@pytest.mark.parametrize("missing", ["session_idle_timeout", "max_request_body_size"])
+def test_a_start_refuses_when_the_mcp_manager_lacks_an_attribute_the_limits_need(launch, monkeypatch, missing):
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Odd(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            delattr(self, missing)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Odd)
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1 and launch.served == []
+    assert any(
+        f"has no {missing}" in m and "idle sessions would pile up" in m and m.endswith("refusing to start") for m in launch.errors()
+    )
+
+
+def test_a_start_refuses_when_the_mcp_manager_no_longer_wraps_its_handler_in_the_body_limit(launch, monkeypatch):
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Unwrapped(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.asgi_app = self._handle_request
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Unwrapped)
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1 and launch.served == []
+    assert any("no longer wraps its handler in RequestBodyLimitMiddleware" in m and m.endswith("refusing to start") for m in launch.errors())
+
+
+def test_a_start_refuses_when_mcp_puts_another_layer_inside_its_body_limit(launch, monkeypatch):
+    from mcp.server.transport_security import RequestBodyLimitMiddleware
+
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Layered(base):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            inner = self._handle_request
+
+            async def extra_layer(scope, receive, send):
+                await inner(scope, receive, send)
+
+            self.asgi_app = RequestBodyLimitMiddleware(extra_layer, self.max_request_body_size)
+
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Layered)
+    with pytest.raises(SystemExit) as info:
+        launch.main()
+    assert info.value.code == 1 and launch.served == []
+    assert any("something else between RequestBodyLimitMiddleware and its handler" in m and m.endswith("refusing to start") for m in launch.errors())
+
+
+def test_the_limit_is_set_on_mcps_own_middleware_instance_which_keeps_what_it_wraps(launch):
+    from mcp.server.transport_security import RequestBodyLimitMiddleware
+
+    launch.main()
+    manager = fastmcp_http.FastMCPStreamableHTTPSessionManager(app=types.SimpleNamespace())
+    assert isinstance(manager.asgi_app, RequestBodyLimitMiddleware)
+    assert manager.asgi_app.max_body_size == oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
+    assert manager.asgi_app.app == manager._handle_request  # nothing between the limit and the handler
+
+
+@pytest.mark.parametrize("seconds, size", [(0, 1000), (-1, 1000), (float("nan"), 1000), (float("inf"), 1000), (5, 0), (5, -1)])
+def test_a_limit_that_is_not_a_positive_number_is_refused(seconds, size):
+    with pytest.raises(oauth_guard.GateError):
+        oauth_guard.limit_idle_sessions(seconds, size)
 
 
 @pytest.mark.anyio
@@ -748,14 +856,14 @@ async def test_an_idle_session_is_freed_and_activity_keeps_it_alive(launch, monk
     put_state(launch.state_dir, json.dumps(document, indent=2).encode())
     launch.main()
     created = []
-    base = fastmcp_http.StreamableHTTPSessionManager
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
 
     class Spy(base):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             created.append(self)
 
-    monkeypatch.setattr(fastmcp_http, "StreamableHTTPSessionManager", Spy)  # to see the manager the app builds
+    monkeypatch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Spy)  # to see the manager the app builds
     headers = {**MCP_HEADERS, "Authorization": f"Bearer {access}"}
     app, http = await http_get_app(launch.servers[-1])
     async with app.router.lifespan_context(app), http:
@@ -775,3 +883,41 @@ async def test_an_idle_session_is_freed_and_activity_keeps_it_alive(launch, monk
         assert gone.status_code == 404  # the client is told to start a new session, as after a restart
         again = await http.post("/mcp", headers=headers, json=INITIALIZE)
         assert again.status_code == 200 and again.headers["mcp-session-id"] != opened.headers["mcp-session-id"]
+
+
+@pytest.mark.anyio
+async def test_a_body_at_the_limit_reaches_the_mcp_handler_and_one_byte_more_gets_413(launch):
+    document = version_1_document()
+    access = next(iter(document["access_tokens"]))
+    put_state(launch.state_dir, json.dumps(document, indent=2).encode())
+    launch.main()
+    reached = []
+    base = fastmcp_http.FastMCPStreamableHTTPSessionManager
+
+    class Spy(base):
+        async def _handle_request(self, scope, receive, send):
+            reached.append(scope["path"])
+            await super()._handle_request(scope, receive, send)
+
+    cap = oauth_guard.MCP_MAX_REQUEST_BODY_BYTES
+    prefix = b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"'
+    suffix = b'"}}'
+
+    def body_of(size: int) -> bytes:
+        return prefix + b"x" * (size - len(prefix) - len(suffix)) + suffix
+
+    headers = {**MCP_HEADERS, "Authorization": f"Bearer {access}"}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", Spy)
+        app, http = await http_get_app(launch.servers[-1])
+        async with app.router.lifespan_context(app), http:
+            inside = await http.post("/mcp", headers=headers, content=body_of(cap))
+            assert len(body_of(cap)) == cap
+            assert inside.status_code != 413 and reached == ["/mcp"]  # past the cap: mcp's own handler answered
+            over = await http.post("/mcp", headers=headers, content=body_of(cap + 1))
+            assert over.status_code == 413 and reached == ["/mcp"]  # refused before the handler
+            # a body of the size of the largest attachment, which mcp 1.30's own default of 4 MiB would have refused
+            from tools.attachments import MAX_UPLOAD_BYTES
+
+            attachment = await http.post("/mcp", headers=headers, content=body_of(4 * ((MAX_UPLOAD_BYTES + 2) // 3) + 1000))
+            assert attachment.status_code != 413 and reached == ["/mcp", "/mcp"]

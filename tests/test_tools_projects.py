@@ -2491,7 +2491,7 @@ def test_the_comment_reads_repeat_the_two_warnings_of_their_texts():
     assert again in spec_text("get", "/v1/projects/{projectId}/tasks/{taskId}/comments")
     task_comment = spec_text("get", "/v1/projects/{projectId}/tasks/{taskId}/comments/{commentId}")
     assert "`BodyHtml` is null rather than empty" in task_comment
-    temporary = "Attachment urls are temporary links: use them now, or read the comment again for a fresh one; never store them."
+    temporary = "Attachment urls are temporary links, valid for one hour: use them now, or read the comment again for a fresh one; never store them."
     for name in ("list_project_comments", "get_project_comment"):
         assert temporary in " ".join(specs()[name].fn.__doc__.split()), name
     single = " ".join(specs()["get_project_comment"].fn.__doc__.split())

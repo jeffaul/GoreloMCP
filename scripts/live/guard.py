@@ -143,6 +143,7 @@ Allowlist (write mode). "Run-created" means the id is in the manifest of this ru
     PATCH /projects/{projectId}/comments/{commentId}, PATCH /projects/{projectId}/tasks/{taskId}/comments/{commentId},
     PATCH /tickets/{ticketId}/approvals/{approvalId}   a comment or approval this run created, recorded under the parent of the path
     POST, DELETE /payments        never
+    POST, PATCH /contacts/tags    never (a contact tag cannot be deleted through the API, so the harness never creates or renames one)
     everything else               blocked
 
 Rules that apply to every JSON body: every string that looks like an email address must be an allowed
@@ -428,6 +429,9 @@ _NEVER: dict[str, str] = {
     "PATCH /v1/assets/agents/{agentAssetId}": "the live harness has no agent writes (an agent asset is a customer's device)",
     "DELETE /v1/assets/custom/{customAssetId}": "this harness never deletes a custom asset (the spec's soft DELETE is not used)",
     "DELETE /v1/contracts/{contractId}": "the live harness never deletes contracts",
+    "POST /v1/contacts/tags": "the live harness never creates contact tags (a contact tag cannot be deleted through the API)",
+    "PATCH /v1/contacts/tags/{tagId}": "the live harness never renames or changes contact tags (a contact tag cannot be deleted "
+    "through the API, and the built-in ones are shared)",
     "POST /v1/payments": "the live harness never records payments (a payment is accounting data that reaches the connected system)",
     "DELETE /v1/payments/{paymentId}": "the live harness never deletes payments (a payment is accounting data)",
 }
