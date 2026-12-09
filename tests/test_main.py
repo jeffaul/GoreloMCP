@@ -793,7 +793,12 @@ def test_a_start_refuses_when_the_mcp_manager_lacks_an_attribute_the_limits_need
     )
 
 
-def test_a_start_refuses_when_the_mcp_manager_no_longer_wraps_its_handler_in_the_body_limit(launch, monkeypatch):
+@pytest.mark.parametrize("already_wrapped", [False, True])
+def test_a_start_refuses_when_the_mcp_manager_no_longer_wraps_its_handler_in_the_body_limit(
+    launch, monkeypatch, already_wrapped
+):
+    if already_wrapped:
+        oauth_guard.limit_idle_sessions(oauth_guard.SESSION_IDLE_TIMEOUT_SECONDS)
     base = fastmcp_http.FastMCPStreamableHTTPSessionManager
 
     class Unwrapped(base):
