@@ -157,8 +157,8 @@ def limit_idle_sessions(seconds: float, max_body_bytes: int = MCP_MAX_REQUEST_BO
         raise GateError("the request body limit of /mcp must be a positive number of bytes")
 
     base = getattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", None)
-    if base is not None and getattr(base, "_gorelo_limited", False):
-        base = base.__mro__[1]  # a second call replaces the first limits, it does not stack on them
+    if base is not None and base.__dict__.get("_gorelo_limited", False):
+        base = base.__mro__[1]  # unwrap only our own class; subclasses still need validation
     if not (isinstance(base, type) and issubclass(base, StreamableHTTPSessionManager)):
         raise GateError(
             "the installed fastmcp has no FastMCPStreamableHTTPSessionManager built on mcp's session manager, so the "
