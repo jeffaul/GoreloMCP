@@ -1,7 +1,10 @@
 """tools/contacts.py: list_contacts, get_contact, create_contact, update_contact and the gated delete_contact."""
 
+import copy
 import json
+import logging
 import re
+import sys
 import typing
 from pathlib import Path
 
@@ -24,6 +27,7 @@ from fastmcp.exceptions import ToolError
 
 import tools.contacts as contacts_module
 from gorelo_client import FORBIDDEN_OPS
+from server import PRIVATE_LOG_ATTRIBUTE, LogValueFilter
 from tools._common import REGISTRY
 
 pytestmark = pytest.mark.anyio
@@ -56,6 +60,14 @@ TOOLS = {
         [],
     ),
     "list_contact_tags": ("read", ["GET /v1/contacts/tags"], False, [], []),
+    "create_contact_tag": (
+        "write", ["POST /v1/contacts/tags", "GET /v1/contacts/tags"], False,
+        ["name", "description", "raise_ticket_priority_id"], ["name"],
+    ),
+    "update_contact_tag": (
+        "write", ["PATCH /v1/contacts/tags/{tagId}", "GET /v1/contacts/tags"], True,
+        ["tag_id", "name", "description", "raise_ticket_priority_id", "clear_fields"], ["tag_id"],
+    ),
     "get_contact": ("read", ["GET /v1/contacts/{contactId}"], False, ["contact_id"], ["contact_id"]),
     "create_contact": (
         "write", ["POST /v1/contacts"], False, CREATE_PARAMS, ["client_id", "first_name", "last_name", "primary_email"]
@@ -65,32 +77,34 @@ TOOLS = {
     ),
 }
 
-# The UpdateContactCommand fields (update_contact copies every one of them from the record, except TagIds, which it sends only
-# when the caller gives tag_ids: a stored tag that went inactive would make the request a 400).
+# The UpdateContactCommand fields. SecondaryEmail comes only from the caller; ClientId is never sent.
 COMMAND_KEYS = {
     "FirstName", "LastName", "ClientId", "LocationId", "PrimaryEmail", "MobilePhone",
     "MobilePhoneCountryCode", "OfficePhone", "OfficePhoneCountryCode", "JobTitle", "Department", "TimeZone",
-    "Description", "TagIds",
+    "Description", "TagIds", "SecondaryEmail",
 }
-READ_ONLY_KEYS = {"Id", "Alias", "Status", "CreatedOn", "UpdatedOn", "IsTemporaryContact", "MergedWithContactId"}
-# The command fields Gorelo requires: always sent, always with a value.
-REQUIRED_KEYS = {"FirstName", "LastName", "ClientId", "PrimaryEmail"}
-# The optional command fields a contact may not have: left out of the body when it has no value.
-OPTIONAL_KEYS = COMMAND_KEYS - REQUIRED_KEYS - {"TagIds"}
+# The command fields clear_fields can send as an explicit null (contract 46a5742d3069 makes them nullable).
+NULLABLE_KEYS = (
+    "MobilePhone", "MobilePhoneCountryCode", "OfficePhone", "OfficePhoneCountryCode", "JobTitle", "Department",
+    "TimeZone", "Description",
+)
+SPARSE_RECORD = {
+    "LocationId": None, "MobilePhone": None, "MobilePhoneCountryCode": None, "OfficePhone": None,
+    "OfficePhoneCountryCode": None, "JobTitle": None, "Department": None, "TimeZone": None, "Description": None,
+}
 
-# The `note` of an update that leaves a stored region code out because the contact has no such phone, pinned word for word
-# (tools/contacts.py _cleared_note): the region parameter with the code it held, and why.
+# The `note` of an update that cleared a stored region code together with its phone, pinned word for word.
 MOBILE_NOTE = (
-    "mobile_phone_country_code (was US) was cleared because the contact has no mobile phone, and Gorelo refuses a region "
-    "code without its phone number."
+    "mobile_phone_country_code (was US) was cleared together with mobile_phone, because Gorelo would otherwise keep a "
+    "region code with no phone number."
 )
 OFFICE_NOTE = (
-    "office_phone_country_code (was US) was cleared because the contact has no office phone, and Gorelo refuses a region "
-    "code without its phone number."
+    "office_phone_country_code (was US) was cleared together with office_phone, because Gorelo would otherwise keep a "
+    "region code with no phone number."
 )
 BOTH_NOTE = (
-    "mobile_phone_country_code (was US) and office_phone_country_code (was CA) were cleared because the contact has no "
-    "mobile phone and no office phone, and Gorelo refuses a region code without its phone number."
+    "mobile_phone_country_code (was US) and office_phone_country_code (was CA) were cleared together with mobile_phone "
+    "and office_phone, because Gorelo would otherwise keep a region code with no phone number."
 )
 # The two phone pairs: phone parameter, region parameter, their command fields and the note of the pair's stored region code.
 PHONE_PAIR_CASES = [
@@ -133,32 +147,6 @@ def contact_record(contact_id=5, **extra):
     return record
 
 
-def command(**overrides):
-    """The UpdateContactCommand update_contact should send for contact_record(), with overrides. It has no contact
-    id: the id is in the path.
-
-    An override of None means "the contact has no such value after the update": the field is LEFT OUT of the body
-    (Gorelo clears a phone, job title, department, time zone or description that a PATCH leaves out, and an explicit null is never sent).
-    """
-    body = {
-        "FirstName": "Jane",
-        "LastName": "Doe",
-        "ClientId": 9101,
-        "LocationId": 9001,
-        "PrimaryEmail": "jane.doe@example.invalid",
-        "MobilePhone": "5555550142",
-        "MobilePhoneCountryCode": "US",
-        "OfficePhone": "5555550199",
-        "OfficePhoneCountryCode": "US",
-        "JobTitle": "Engineer",
-        "Department": "IT",
-        "TimeZone": "UTC",
-        "Description": "Notes",
-    }
-    body.update(overrides)
-    return {key: value for key, value in body.items() if value is not None}
-
-
 def trace(text):
     return f"{text} [trace {TEST_TRACE_ID}]"
 
@@ -171,25 +159,36 @@ def only(record, *drop):
     return {key: value for key, value in record.items() if key not in drop}
 
 
-def routed_update(mock, record=None, answer=None):
-    """GET /v1/contacts/5 returns `record`, PATCH /v1/contacts/5 (the id is in the path) returns `answer` (default: the record)."""
+def applied(record, body):
+    """What Gorelo does with a partial update (probed 2026-12-04): a field sent replaces the stored one (null clears it),
+    SecondaryEmail replaces the Alias, TagIds replaces the tags; a field left out is kept."""
+    after = dict(record)
+    for key, value in body.items():
+        if key == "SecondaryEmail":
+            after["Alias"] = ",".join(value) or None
+        else:
+            after[key] = sorted(value) if key == "TagIds" else value
+    return after
+
+
+def routed_update(mock, record=None, answer=None, contact_id=5):
+    """GET /v1/contacts/5 returns `record`; PATCH /v1/contacts/5 returns `answer` (default: the record with the body
+    applied the way Gorelo applies it)."""
     record = contact_record() if record is None else record
-    mock.on("GET", CONTACT_5, envelope(record))
-    mock.on("PATCH", CONTACT_5, envelope(record if answer is None else answer))
+    path = f"{CONTACTS}/{contact_id}"
+    mock.on("GET", path, envelope(record))
+    mock.on("PATCH", path, (lambda request: envelope(applied(record, request.json))) if answer is None else envelope(answer))
 
 
-def assert_no_nulls(body):
-    """ the PATCH body never carries an explicit null, and the four required fields always have a value."""
-    assert [key for key, value in body.items() if value is None] == [], f"explicit null sent: {body}"
-    assert REQUIRED_KEYS <= set(body)
+def forget(mock):
+    """Drop every route and recorded request: MockGorelo.reset keeps the routes, and the first one registered wins."""
+    mock.reset()
+    mock._routes.clear()
 
 
 def patched(mock):
-    """The PATCH requests, each checked for explicit nulls."""
-    requests = [r for r in mock.requests if r.method == "PATCH"]
-    for request in requests:
-        assert_no_nulls(request.json)
-    return requests
+    """The PATCH requests."""
+    return [r for r in mock.requests if r.method == "PATCH"]
 
 
 # --------------------------------------------------------------------------
@@ -279,11 +278,11 @@ def test_list_contacts_field_map_uses_client_ids_and_never_the_legacy_client_id(
     assert {path.lower() for path in spec.field_map.values()} == {q.lower() for q in op.query_params} - {"clientid"}
 
 
-def test_update_contact_command_is_exactly_the_spec_command_without_what_the_api_never_returns(spec_index):
+def test_update_contact_command_is_exactly_the_spec_command(spec_index):
     op = spec_index.op("PATCH /v1/contacts/{contactId}")
-    assert COMMAND_KEYS | {"SecondaryEmail"} == set(op.body["fields"])
-    assert set(op.body["required"]) <= COMMAND_KEYS
-    assert set(contacts_module.COPIED_FIELDS) | {"TagIds"} == COMMAND_KEYS  # TagIds is sent only with tag_ids
+    assert COMMAND_KEYS == set(op.body["fields"])
+    assert op.body["required"] == []
+    assert set(contacts_module.KEPT_PARAMS) | {"secondary_email", "tag_ids"} == set(contacts_module.UPDATE_FIELD_MAP)
     assert "ContactId" not in op.body["fields"]  # the contact id is in the path (contract e15cb5a18ec2)
 
 
@@ -315,28 +314,17 @@ async def test_each_id_description_names_the_tool_that_resolves_it(server, name,
     assert resolver in tool.inputSchema["properties"][param]["description"]
 
 
-# The sentence of update_contact's description about the secondary emails: the API cannot show them, the user sees them in the
-# Gorelo app, so the model asks the user for the complete list; the list replaces all of them and [] erases them.
-SECONDARY_SENTENCE = (
-    "The API cannot show the secondary emails, the user sees them in the Gorelo app: to change them ask the user for the "
-    "complete list; secondary_email REPLACES all ([] erases)."
-)
-
-
-def test_the_update_docstring_says_what_gorelo_clears_what_it_keeps_and_what_secondary_email_replaces():
+def test_the_update_docstring_says_what_is_sent_what_alias_is_and_what_secondary_email_replaces():
     doc = flat(contacts_module.update_contact.__doc__)
-    # live, 2026-10-24: a PATCH clears the phones, job title, department, time zone and description it leaves out, so the
-    # tool reads the contact first and re-sends them; a LocationId and the secondary emails that are left out are kept
-    assert "Gorelo clears the phones, job title, department, time zone and description an update leaves out" in doc
-    assert "so this tool reads the contact and re-sends them." in doc
-    assert "Location and secondary emails you do not send are kept" in doc
-    # the API cannot show the secondary emails but the user sees them in the Gorelo app, so the model asks the user for the
-    # complete list; a list that is passed replaces them all
-    assert SECONDARY_SENTENCE in doc
-    assert "The location can be moved, not cleared." in doc
-    assert "Side effects: overwrites the contact" in doc and "an app edit made between the read and the write is lost" in doc
-    # nothing is left of the false claim that nobody can read the list, of the old flag or of the old refusal
-    for gone in ("nobody can read", "clear_secondary_email_ok", "refused before anything is sent", "replaces the whole contact"):
+    for fragment in (
+        "Only what you pass is sent; Gorelo keeps the rest.", "clearing a phone also clears its region code",
+        "get_contact's Alias holds the secondary emails; secondary_email REPLACES all ([] erases), so to add one send the "
+        "complete list.",
+        "The location can be moved, not cleared; the contact cannot move to another client.",
+        "on a mismatch the error gives the previous values", "Side effects: overwrites the contact",
+    ):
+        assert fragment in doc, fragment
+    for gone in ("cannot show", "re-sends", "in the Gorelo app", "clear_secondary_email_ok", "between the read and the write"):
         assert gone not in doc, gone
 
 
@@ -347,20 +335,25 @@ async def test_the_update_parameters_explain_clear_fields_and_secondary_email(se
     assert props["clear_fields"]["type"] == "array"
     assert props["clear_fields"]["items"] == {"type": "string", "enum": list(contacts_module.CLEARABLE_FIELDS)}
     assert "location_id" not in props["clear_fields"]["items"]["enum"]  # Gorelo cannot clear a contact's location
-    assert props["clear_fields"]["description"] == (
-        "Fields to clear: the contact ends up without them. Not with a value for the same field."
-    )
-    assert [f for f in contacts_module.CLEARABLE_FIELDS if f.endswith("_country_code")] == [
-        "mobile_phone_country_code", "office_phone_country_code",
-    ]
+    assert "Clearing a phone also clears its region code." in props["clear_fields"]["description"]
     secondary = props["secondary_email"]["description"]
     assert secondary == (
-        "COMPLETE list; replaces ALL secondary emails ([] erases them). The API cannot show them but the user sees them in "
-        "the Gorelo app: to change them, ask the user for the complete list. Omit it to keep them."
+        "COMPLETE list; replaces ALL secondary emails ([] erases them). The current ones are get_contact's Alias "
+        "(comma-separated): to add one, send them all. Omit it to keep them."
     )
     assert len(secondary) <= 220  # MAX_PARAM_DESCRIPTION_CHARS of tests/test_integration.py
-    assert "nobody can read" not in secondary and "Gorelo app" in secondary and "ask the user" in secondary
-    assert "clear_secondary_email_ok" not in props  # the flag is gone: omitting secondary_email loses nothing
+    assert len(tool.description) <= 900
+
+
+async def test_no_contacts_text_says_the_api_cannot_show_the_secondary_emails(server):
+    for tool in await list_tools(server):
+        if tool.name in TOOLS:
+            texts = [tool.description, *[p["description"] for p in tool.inputSchema["properties"].values()]]
+            for text in texts:
+                assert "cannot show" not in text and "never included" not in text and "does not return it" not in text
+    listed = {t.name: flat(t.description) for t in await list_tools(server)}
+    assert "Alias holds the secondary emails" in listed["get_contact"]
+    assert "Alias holds the secondary emails" in listed["list_contacts"]
 
 
 def test_the_create_docstring_says_nothing_is_inferred():
@@ -880,32 +873,29 @@ async def test_create_contact_refuses_an_answer_that_is_not_a_record_with_an_id(
 
 
 # --------------------------------------------------------------------------
-# update_contact: the full command
+# update_contact: the body holds only the caller's changes
 # --------------------------------------------------------------------------
 
 
-async def test_update_contact_reads_the_contact_then_sends_the_complete_command(server, mock_gorelo):
-    updated = contact_record(JobTitle="CTO")
-    routed_update(mock_gorelo, answer=updated)
+async def test_update_contact_reads_the_contact_then_sends_only_the_change(server, mock_gorelo):
+    routed_update(mock_gorelo)
     result = await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
-    assert result == updated
+    assert result == contact_record(JobTitle="CTO")
     assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", CONTACT_5), ("PATCH", CONTACT_5)]
     get, patch = mock_gorelo.requests
     assert get.query == {} and get.content == b""
-    assert patch.query == {} and patch.json == command(JobTitle="CTO")
+    assert patch.query == {} and patch.json == {"JobTitle": "CTO"}
 
 
-async def test_update_contact_puts_the_id_in_the_path_and_sends_no_contact_id_in_the_body(server, mock_gorelo):
-    # contract e15cb5a18ec2: PATCH /v1/contacts/{contactId}, and UpdateContactCommand has no ContactId field
+async def test_update_contact_puts_the_id_in_the_path_and_sends_no_contact_or_client_id(server, mock_gorelo):
     routed_update(mock_gorelo)
-    mock_gorelo.on("GET", "/v1/contacts/6", envelope(contact_record(6)))
-    mock_gorelo.on("PATCH", "/v1/contacts/6", envelope(contact_record(6, JobTitle="CTO")))
+    routed_update(mock_gorelo, record=contact_record(6), contact_id=6)
     await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
     await call_tool(server, "update_contact", {"contact_id": 6, "job_title": "CTO"})
     patches = patched(mock_gorelo)
     assert [(r.path, r.raw_path) for r in patches] == [(CONTACT_5, CONTACT_5), ("/v1/contacts/6", "/v1/contacts/6")]
     for request in patches:
-        assert "ContactId" not in request.json and "contactId" not in request.json and "Id" not in request.json
+        assert not set(request.json) & {"ContactId", "contactId", "Id", "ClientId"}
     assert not any(r.method == "PATCH" and r.path == CONTACTS for r in mock_gorelo.requests)  # never the removed form
 
 
@@ -917,9 +907,12 @@ def test_update_contact_declares_the_published_operation_and_no_override_is_invo
     assert "PATCH /v1/contacts" not in spec_index.ops  # the collection form is gone from the published spec
     op = spec_index.op(spec.ops[1])
     assert op.path_params == {"contactId": {"type": "integer", "format": "int64"}}
-    assert "ContactId" not in op.body["fields"] and set(op.body["required"]) == REQUIRED_KEYS
+    assert "ContactId" not in op.body["fields"] and op.body["required"] == []  # a partial update since contract 46a5742d3069
+    for key in NULLABLE_KEYS:
+        assert op.body["fields"][key]["nullable"] is True, key
     doc = contacts_module.__doc__ or ""
     assert "PATCH /v1/contacts/{contactId}" in doc and "no ContactId field" in doc and "section retired" in doc
+    assert "PARTIAL update" in doc and "46a5742d3069" in doc
 
 
 async def test_update_contact_reports_a_405_as_an_error_never_as_a_success(server, mock_gorelo):
@@ -929,62 +922,6 @@ async def test_update_contact_reports_a_405_as_an_error_never_as_a_success(serve
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "X"})
     assert text.startswith("Gorelo returned an unexpected response for update_contact: PATCH /v1/contacts/{contactId}: ")
     assert "HTTP 405" in text and [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]
-
-
-async def test_update_contact_sends_every_command_field_and_never_a_read_only_one(server, mock_gorelo, spec_index):
-    routed_update(mock_gorelo)
-    await call_tool(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    body = patched(mock_gorelo)[0].json
-    assert set(body) == COMMAND_KEYS - {"TagIds"}  # TagIds only with tag_ids
-    assert not set(body) & READ_ONLY_KEYS
-    op = spec_index.op("PATCH /v1/contacts/{contactId}")
-    assert set(body) <= set(op.body["fields"]) and set(op.body["required"]) <= set(body)
-
-
-async def test_update_contact_preserves_every_value_it_was_not_told_to_change(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    await call_tool(server, "update_contact", {"contact_id": 5, "first_name": "Janet"})
-    body = patched(mock_gorelo)[0].json
-    expected = command(FirstName="Janet")
-    assert body == expected
-    # a PATCH with only the required fields clears the phones and the job title, so the update sends their current values too
-    for kept in ("MobilePhone", "MobilePhoneCountryCode", "OfficePhone", "JobTitle", "Department", "TimeZone", "Description", "LocationId"):
-        assert body[kept] == contact_record()[kept]
-
-
-async def test_update_contact_omits_the_values_the_contact_does_not_have_and_sends_no_null(server, mock_gorelo):
-    # PATCH /v1/contacts/{contactId} clears a field it leaves out (a LocationId is kept), so an explicit null adds nothing; most of these
-    # fields are not nullable in the spec, so an explicit null is never sent
-    sparse = contact_record(
-        LocationId=None, MobilePhone=None, MobilePhoneCountryCode=None, OfficePhone=None,
-        OfficePhoneCountryCode=None, JobTitle=None, Department=None, TimeZone=None, Description=None, TagIds=[],
-    )
-    routed_update(mock_gorelo, record=sparse)
-    await call_tool(server, "update_contact", {"contact_id": 5, "last_name": "Smith"})
-    body = patched(mock_gorelo)[0].json
-    assert body == {
-        "FirstName": "Jane", "LastName": "Smith", "ClientId": 9101,
-        "PrimaryEmail": "jane.doe@example.invalid",
-    }
-    assert None not in body.values()  # no value of the body is null
-    assert set(body) == REQUIRED_KEYS and not set(body) & OPTIONAL_KEYS
-
-
-async def test_update_contact_copies_empty_strings_from_the_record_as_they_are(server, mock_gorelo):
-    routed_update(mock_gorelo, record=contact_record(JobTitle="", Description=""))
-    await call_tool(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    body = patched(mock_gorelo)[0].json
-    assert body["JobTitle"] == "" and body["Description"] == "" and body["Department"] == "Ops"
-
-
-async def test_update_contact_takes_the_client_from_the_record_and_cannot_move_it(server, mock_gorelo):
-    routed_update(mock_gorelo, record=contact_record(ClientId=9102))
-    await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "X"})
-    assert patched(mock_gorelo)[0].json["ClientId"] == 9102
-    tool = next(t for t in await list_tools(server) if t.name == "update_contact")
-    assert "client_id" not in tool.inputSchema["properties"]
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "client_id": 9101, "job_title": "X"})
-    assert "client_id" in text and len(patched(mock_gorelo)) == 1
 
 
 @pytest.mark.parametrize(
@@ -1004,13 +941,13 @@ async def test_update_contact_takes_the_client_from_the_record_and_cannot_move_i
         ("description", "New notes", "Description"),
     ],
 )
-async def test_each_changeable_field_replaces_exactly_its_own_command_field(server, mock_gorelo, param, value, key):
+async def test_each_changeable_field_sends_exactly_its_own_field(server, mock_gorelo, param, value, key):
     routed_update(mock_gorelo)
     await call_tool(server, "update_contact", {"contact_id": 5, param: value})
-    assert patched(mock_gorelo)[0].json == command(**{key: value})
+    assert patched(mock_gorelo)[0].json == {key: value}
 
 
-async def test_several_changes_are_applied_in_one_command(server, mock_gorelo):
+async def test_several_changes_are_applied_in_one_body_and_cleared_fields_are_explicit_nulls(server, mock_gorelo):
     routed_update(mock_gorelo)
     await call_tool(
         server,
@@ -1024,13 +961,42 @@ async def test_several_changes_are_applied_in_one_command(server, mock_gorelo):
             "clear_fields": ["department", "description"],
         },
     )
-    body = patched(mock_gorelo)[0].json
-    assert body == command(
-        FirstName="Janet", MobilePhone="5555550100", MobilePhoneCountryCode="CA", JobTitle="CTO",
-        Department=None, Description=None,  # cleared: left out of the body
-    )
-    assert "Department" not in body and "Description" not in body
+    assert patched(mock_gorelo)[0].json == {
+        "FirstName": "Janet", "MobilePhone": "5555550100", "MobilePhoneCountryCode": "CA", "JobTitle": "CTO",
+        "Department": None, "Description": None,
+    }
     assert len(mock_gorelo.requests) == 2
+
+
+async def test_a_contact_with_stored_nulls_is_updated_without_copying_or_requiring_anything(server, mock_gorelo):
+    sparse = contact_record(LastName=None, ClientId=None, **SPARSE_RECORD)
+    routed_update(mock_gorelo, record=sparse)
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "department": "Ops"})
+    assert patched(mock_gorelo)[0].json == {"Department": "Ops"}
+    assert result["Department"] == "Ops" and "note" not in result
+
+
+async def test_a_record_missing_a_field_the_call_does_not_touch_does_not_block_the_update(server, mock_gorelo):
+    routed_update(mock_gorelo, record=only(contact_record(), "TimeZone", "MobilePhone", "TagIds", "Alias"))
+    await call_tool(server, "update_contact", {"contact_id": 5, "department": "Ops"})
+    assert patched(mock_gorelo)[0].json == {"Department": "Ops"}
+
+
+@pytest.mark.parametrize("key", ["MobilePhone", "MobilePhoneCountryCode"])
+async def test_a_record_missing_a_field_a_phone_rule_needs_is_refused_before_the_write(server, mock_gorelo, key):
+    routed_update(mock_gorelo, record=only(contact_record(), key))
+    other = "mobile_phone_country_code" if key == "MobilePhone" else "mobile_phone"
+    value = "CA" if key == "MobilePhone" else "5555550100"
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, other: value})
+    assert f"GET /v1/contacts/{{contactId}}: the contact record has no {key}" in text and "nothing was written" in text
+    assert patched(mock_gorelo) == []
+
+
+async def test_update_contact_cannot_move_a_contact(server, mock_gorelo):
+    tool = next(t for t in await list_tools(server) if t.name == "update_contact")
+    assert "client_id" not in tool.inputSchema["properties"]
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "client_id": 9101, "job_title": "X"})
+    assert "client_id" in text and mock_gorelo.requests == []
 
 
 # --------------------------------------------------------------------------
@@ -1047,85 +1013,49 @@ async def test_several_changes_are_applied_in_one_command(server, mock_gorelo):
         ("description", "Description"),
     ],
 )
-async def test_clear_fields_leaves_the_named_field_out_of_the_body_and_keeps_the_rest(server, mock_gorelo, param, key):
-    # clearing is done by omitting the field (Gorelo clears what a PATCH leaves out), never by sending a null. The two phones are
-    # not in this list: a phone that is cleared alone takes its stored region code with it (see the tests of that rule below)
+async def test_clear_fields_sends_an_explicit_null_for_the_named_field_only(server, mock_gorelo, param, key):
     routed_update(mock_gorelo)
     result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [param]})
-    body = patched(mock_gorelo)[0].json
-    assert key not in body
-    assert body == {k: v for k, v in command().items() if k != key}
-    assert None not in body.values()
-    assert "note" not in result
-
-
-async def test_a_phone_and_its_region_can_be_cleared_together(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    await call_tool(
-        server,
-        "update_contact",
-        {"contact_id": 5, "clear_fields": ["mobile_phone", "mobile_phone_country_code"]},
-    )
-    body = patched(mock_gorelo)[0].json
-    assert "MobilePhone" not in body and "MobilePhoneCountryCode" not in body
-    assert body == command(MobilePhone=None, MobilePhoneCountryCode=None)
+    assert patched(mock_gorelo)[0].json == {key: None}
+    assert result[key] is None and "note" not in result
 
 
 async def test_every_clearable_field_can_be_cleared_at_once(server, mock_gorelo):
     routed_update(mock_gorelo)
-    await call_tool(
-        server,
-        "update_contact",
-        {"contact_id": 5, "clear_fields": list(contacts_module.CLEARABLE_FIELDS)},
-    )
-    body = patched(mock_gorelo)[0].json
-    assert body == command(
-        MobilePhone=None, MobilePhoneCountryCode=None, OfficePhone=None,
-        OfficePhoneCountryCode=None, JobTitle=None, Department=None, TimeZone=None, Description=None,
-    )
-    # every clearable field is gone, the four required ones remain with values, and so do the location (it cannot be cleared)
-    # and the tags are not sent at all (clear_fields never touches them: only tag_ids=[] removes tags)
-    assert set(body) == REQUIRED_KEYS | {"LocationId"} and body["LocationId"] == 9001
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": list(contacts_module.CLEARABLE_FIELDS)})
+    assert patched(mock_gorelo)[0].json == {contacts_module.UPDATE_FIELD_MAP[p]: None for p in contacts_module.CLEARABLE_FIELDS}
+    assert "note" not in result  # the region codes were asked for by name
 
 
 async def test_a_repeated_name_in_clear_fields_is_cleared_once(server, mock_gorelo):
     routed_update(mock_gorelo)
-    await call_tool(
-        server, "update_contact",
-        {"contact_id": 5, "clear_fields": ["job_title", "job_title"]},
-    )
-    body = patched(mock_gorelo)[0].json
-    assert body == command(JobTitle=None) and "JobTitle" not in body
+    await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": ["job_title", "job_title"]})
+    assert patched(mock_gorelo)[0].json == {"JobTitle": None}
 
 
-async def test_clear_fields_for_a_field_that_is_already_null_is_left_out_too(server, mock_gorelo):
+async def test_clearing_a_field_that_is_already_null_still_sends_the_null(server, mock_gorelo):
     routed_update(mock_gorelo, record=contact_record(Department=None))
     await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": ["department"]})
-    body = patched(mock_gorelo)[0].json
-    assert body == command(Department=None) and "Department" not in body
+    assert patched(mock_gorelo)[0].json == {"Department": None}
 
 
 async def test_an_empty_clear_fields_list_is_a_local_error_and_sends_nothing(server, mock_gorelo):
-    text = await call_tool_error(
-        server, "update_contact", {"contact_id": 5, "clear_fields": []}
-    )
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": []})
     assert "clear_fields: must not be an empty list; omit it when nothing should be cleared" in text
     assert mock_gorelo.requests == []
 
 
-# What update_contact says when asked to clear the location (live, on a test client, 2026-10-24: a PATCH that leaves LocationId
-# out or sends it as null keeps the location).
+# What update_contact says when asked to clear the location (live, 2026-12-04: "LocationId": null keeps the location).
 LOCATION_CANNOT_BE_CLEARED = (
     "clear_fields: Gorelo cannot clear a contact's location through the API (leaving it out or sending null keeps it; "
-    "verified 2026-10-24); pass location_id to move the contact to another location of its client, or clear it in the "
+    "verified 2026-12-04); pass location_id to move the contact to another location of its client, or clear it in the "
     "Gorelo app"
 )
 
-# What update_contact says when asked to clear something that cannot be cleared.
 CANNOT_BE_CLEARED = [
-    (["first_name"], "clear_fields: first_name cannot be cleared because Gorelo requires it"),
-    (["last_name"], "clear_fields: last_name cannot be cleared because Gorelo requires it"),
-    (["primary_email"], "clear_fields: primary_email cannot be cleared because Gorelo requires it"),
+    (["first_name"], "clear_fields: first_name cannot be cleared (Gorelo ignores null and refuses a blank)"),
+    (["last_name"], "clear_fields: this tool never blanks a last name; pass a new value in last_name instead"),
+    (["primary_email"], "clear_fields: primary_email cannot be cleared (Gorelo ignores null and refuses a blank)"),
     (["secondary_email"], "clear_fields: secondary_email is not cleared through clear_fields; pass secondary_email=[]"),
     (["client_id"], "clear_fields: unknown field 'client_id'; accepted: mobile_phone,"),
     (["location_id"], LOCATION_CANNOT_BE_CLEARED),
@@ -1136,11 +1066,7 @@ CANNOT_BE_CLEARED = [
 
 @pytest.mark.parametrize("clear_fields, fragment", CANNOT_BE_CLEARED)
 async def test_clear_fields_is_a_literal_list_so_the_schema_refuses_every_other_name(server, mock_gorelo, clear_fields, fragment):
-    # like update_item's, clear_fields offers only the clearable names; any other is refused by the schema
-    # before the tool runs (the error lists the accepted names), with no HTTP call
-    text = await call_tool_error(
-        server, "update_contact", {"contact_id": 5, "clear_fields": clear_fields}
-    )
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": clear_fields})
     assert "clear_fields." in text and "Input should be" in text
     for accepted in contacts_module.CLEARABLE_FIELDS:
         assert f"'{accepted}'" in text, accepted
@@ -1151,12 +1077,9 @@ async def test_clear_fields_is_a_literal_list_so_the_schema_refuses_every_other_
 async def test_update_contact_called_directly_still_explains_why_a_name_cannot_be_cleared(
     client_factory, mock_gorelo, clear_fields, fragment
 ):
-    # defence in depth for a caller that skips the schema (a test, another helper): the friendly reasons stay
     async with client_factory() as client:
         with pytest.raises(ToolError) as caught:
-            await contacts_module.update_contact(
-                make_ctx(client), contact_id=5, clear_fields=clear_fields
-            )
+            await contacts_module.update_contact(make_ctx(client), contact_id=5, clear_fields=clear_fields)
     assert fragment in str(caught.value)
     assert mock_gorelo.requests == []
 
@@ -1170,8 +1093,7 @@ def test_the_clearable_names_are_the_literal_of_the_schema_and_never_the_require
 
 async def test_a_field_cannot_be_given_a_value_and_cleared_in_the_same_call(server, mock_gorelo):
     text = await call_tool_error(
-        server, "update_contact",
-        {"contact_id": 5, "job_title": "CTO", "clear_fields": ["job_title"]},
+        server, "update_contact", {"contact_id": 5, "job_title": "CTO", "clear_fields": ["job_title"]}
     )
     assert text == "job_title: cannot be given a value and listed in clear_fields in the same call"
     assert mock_gorelo.requests == []
@@ -1183,71 +1105,78 @@ async def test_a_blank_value_next_to_clear_fields_is_just_a_second_way_of_saying
         server, "update_contact",
         {"contact_id": 5, "job_title": "", "department": "  ", "clear_fields": ["job_title", "department"]},
     )
-    body = patched(mock_gorelo)[0].json
-    assert body == command(JobTitle=None, Department=None) and "JobTitle" not in body and "Department" not in body
+    assert patched(mock_gorelo)[0].json == {"JobTitle": None, "Department": None}
 
 
-@pytest.mark.parametrize(
-    "param", ["mobile_phone", "office_phone", "job_title", "department", "time_zone", "description"]
-)
+@pytest.mark.parametrize("param", ["mobile_phone", "office_phone", "job_title", "department", "time_zone", "description"])
 @pytest.mark.parametrize("blank", ["", "   "])
 async def test_a_blank_optional_value_is_rejected_with_the_way_to_clear_it(server, mock_gorelo, param, blank):
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, param: blank})
-    assert text == (
-        f"{param}: must not be empty or whitespace only; to remove the stored value pass "
-        f'clear_fields=["{param}"]'
-    )
+    assert text == f'{param}: must not be empty or whitespace only; to remove the stored value pass clear_fields=["{param}"]'
     assert mock_gorelo.requests == []
 
 
-@pytest.mark.parametrize("param", ["first_name", "last_name", "primary_email"])
-async def test_a_blank_required_value_is_rejected_and_cannot_be_cleared(server, mock_gorelo, param):
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, param: " "})
-    assert text == f"{param}: must not be empty; Gorelo requires it and it cannot be cleared"
+@pytest.mark.parametrize(
+    "param, message",
+    [
+        ("first_name", "first_name: must not be empty; Gorelo refuses a blank first_name, omit it to keep it"),
+        ("last_name", "last_name: must not be empty; this tool never blanks a last name, omit it to keep it"),
+        ("primary_email", "primary_email: must not be empty; Gorelo refuses a blank primary_email, omit it to keep it"),
+    ],
+)
+async def test_a_blank_required_value_is_rejected(server, mock_gorelo, param, message):
+    assert await call_tool_error(server, "update_contact", {"contact_id": 5, param: " "}) == message
     assert mock_gorelo.requests == []
 
 
 # --------------------------------------------------------------------------
-# update_contact: the location and the secondary emails
+# update_contact: the location and the secondary emails (the record's Alias)
 # --------------------------------------------------------------------------
 
-# Live, on a test client, 2026-10-24: a PATCH that leaves LocationId and SecondaryEmail out KEEPS both
-# (a search by Query on a secondary address was the oracle: no read returns SecondaryEmail), "LocationId": null keeps the
-# location, and "SecondaryEmail": [] clears the secondary emails. So an update that does not pass secondary_email just sends
-# no SecondaryEmail, and a location is never cleared.
 
-
-async def test_an_update_without_secondary_email_is_not_refused_and_sends_no_secondary_email(server, mock_gorelo):
-    routed_update(mock_gorelo)
+async def test_an_update_without_secondary_email_sends_no_secondary_email(server, mock_gorelo):
+    routed_update(mock_gorelo, record=contact_record(Alias="a@example.invalid"))
     result = await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", CONTACT_5), ("PATCH", CONTACT_5)]  # one read, one write
-    body = patched(mock_gorelo)[0].json
-    assert "SecondaryEmail" not in body and body == command(JobTitle="CTO")
-    assert "note" not in result
+    assert patched(mock_gorelo)[0].json == {"JobTitle": "CTO"}
+    assert result["Alias"] == "a@example.invalid" and "note" not in result
 
 
-async def test_a_secondary_email_list_is_sent_whole(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    await call_tool(
-        server, "update_contact",
-        {"contact_id": 5, "job_title": "CTO", "secondary_email": ["a@example.invalid", "b@example.invalid"]},
-    )
-    assert patched(mock_gorelo)[0].json == command(
-        JobTitle="CTO", SecondaryEmail=["a@example.invalid", "b@example.invalid"]
-    )
+async def test_a_secondary_email_list_is_sent_whole_and_matched_against_alias(server, mock_gorelo):
+    routed_update(mock_gorelo, answer=contact_record(Alias="B@Example.invalid, a@example.invalid"))
+    await call_tool(server, "update_contact", {"contact_id": 5, "secondary_email": ["a@example.invalid", " b@example.invalid"]})
+    assert patched(mock_gorelo)[0].json == {"SecondaryEmail": ["a@example.invalid", " b@example.invalid"]}
 
 
-async def test_an_empty_secondary_email_list_erases_them_explicitly(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO", "secondary_email": []})
-    assert patched(mock_gorelo)[0].json == command(JobTitle="CTO", SecondaryEmail=[])
-
-
-async def test_secondary_email_alone_is_a_valid_update(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    await call_tool(server, "update_contact", {"contact_id": 5, "secondary_email": ["only@example.invalid"]})
-    assert patched(mock_gorelo)[0].json == command(SecondaryEmail=["only@example.invalid"])
+@pytest.mark.parametrize("alias", [None, "", "  "])
+async def test_an_empty_secondary_email_list_erases_them_and_alias_must_be_empty(server, mock_gorelo, alias):
+    routed_update(mock_gorelo, answer=contact_record(Alias=alias))
+    await call_tool(server, "update_contact", {"contact_id": 5, "secondary_email": []})
+    assert patched(mock_gorelo)[0].json == {"SecondaryEmail": []}
     assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]
+
+
+@pytest.mark.parametrize(
+    "sent, alias",
+    [
+        ([], "old@example.invalid"),
+        (["a@example.invalid"], None),
+        (["a@example.invalid"], "a@example.invalid,old@example.invalid"),
+        (["a@example.invalid", "b@example.invalid"], "a@example.invalid"),
+    ],
+)
+async def test_an_alias_that_does_not_match_the_list_sent_is_unconfirmed_and_gives_the_previous_alias(
+    server, mock_gorelo, sent, alias
+):
+    routed_update(mock_gorelo, record=contact_record(Alias="before@example.invalid"), answer=contact_record(Alias=alias))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "secondary_email": sent})
+    assert "Alias does not match the secondary_email list that was sent" in text
+    assert 'secondary_email: "before@example.invalid"' in text and "may have been applied" in text
+
+
+async def test_an_answer_without_alias_does_not_confirm_a_secondary_email_list(server, mock_gorelo):
+    routed_update(mock_gorelo, answer=only(contact_record(), "Alias"))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "secondary_email": []})
+    assert "Alias does not match" in text
 
 
 async def test_a_blank_secondary_address_is_a_local_error(server, mock_gorelo):
@@ -1265,16 +1194,10 @@ async def test_the_removed_secondary_email_flag_is_refused_by_the_schema(server,
     assert mock_gorelo.requests == []
 
 
-async def test_the_location_from_the_record_is_still_copied_when_the_caller_does_not_pass_one(server, mock_gorelo):
-    routed_update(mock_gorelo, record=contact_record(LocationId=9007))
-    await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
-    assert patched(mock_gorelo)[0].json == command(JobTitle="CTO", LocationId=9007)
-
-
-async def test_a_new_location_replaces_the_stored_one(server, mock_gorelo):
+async def test_a_new_location_is_sent_and_nothing_else(server, mock_gorelo):
     routed_update(mock_gorelo, record=contact_record(LocationId=9007))
     await call_tool(server, "update_contact", {"contact_id": 5, "location_id": 9002})
-    assert patched(mock_gorelo)[0].json == command(LocationId=9002)
+    assert patched(mock_gorelo)[0].json == {"LocationId": 9002}
 
 
 async def test_clearing_the_location_is_refused_before_any_http_call_naming_clear_fields(client_factory, mock_gorelo):
@@ -1287,16 +1210,14 @@ async def test_clearing_the_location_is_refused_before_any_http_call_naming_clea
 
 async def test_clearing_the_location_through_the_server_is_refused_by_the_schema_with_no_http_call(server, mock_gorelo):
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": ["location_id"]})
-    assert "clear_fields." in text and "Input should be 'mobile_phone', 'mobile_phone_country_code'" in text  # not offered
+    assert "clear_fields." in text and "Input should be 'mobile_phone', 'mobile_phone_country_code'" in text
     assert mock_gorelo.requests == []
 
 
 async def test_a_location_cannot_be_cleared_next_to_other_clears_either(client_factory, mock_gorelo):
     async with client_factory() as client:
         with pytest.raises(ToolError) as caught:
-            await contacts_module.update_contact(
-                make_ctx(client), contact_id=5, clear_fields=["job_title", "location_id"]
-            )
+            await contacts_module.update_contact(make_ctx(client), contact_id=5, clear_fields=["job_title", "location_id"])
     assert str(caught.value) == LOCATION_CANNOT_BE_CLEARED
     assert mock_gorelo.requests == []
 
@@ -1308,7 +1229,7 @@ async def test_a_location_cannot_be_cleared_next_to_other_clears_either(client_f
 
 async def test_update_contact_with_nothing_to_change_is_a_local_error(server, mock_gorelo):
     text = await call_tool_error(server, "update_contact", {"contact_id": 5})
-    assert text.startswith("nothing to update: pass at least one of first_name, last_name, primary_email")
+    assert text.startswith("nothing to update: pass at least one of first_name,")
     assert "secondary_email, tag_ids or clear_fields" in text
     assert mock_gorelo.requests == []
 
@@ -1321,13 +1242,14 @@ async def test_update_contact_rejects_an_id_that_cannot_exist_naming_contact_id(
 
 
 async def test_update_contact_rejects_a_location_that_cannot_exist(server, mock_gorelo):
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "location_id": 0})
-    assert text.startswith("location_id: expected a positive whole number")
+    for bad in (0, -1):
+        text = await call_tool_error(server, "update_contact", {"contact_id": 5, "location_id": bad})
+        assert text.startswith("location_id: expected a positive whole number")
     assert mock_gorelo.requests == []
 
 
 @pytest.mark.parametrize("region_param", ["mobile_phone_country_code", "office_phone_country_code"])
-@pytest.mark.parametrize("dial_code", ["1", "+1", "us", ""])
+@pytest.mark.parametrize("dial_code", ["1", "+1", "us", "USA", ""])
 async def test_update_contact_rejects_a_dial_code_or_a_badly_written_region(server, mock_gorelo, region_param, dial_code):
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, region_param: dial_code})
     assert text.startswith(f"{region_param}: expected a 2 letter ISO region code in capitals")
@@ -1337,177 +1259,49 @@ async def test_update_contact_rejects_a_dial_code_or_a_badly_written_region(serv
 async def test_a_new_phone_keeps_the_region_the_contact_already_has(server, mock_gorelo):
     routed_update(mock_gorelo)
     await call_tool(server, "update_contact", {"contact_id": 5, "mobile_phone": "5555550100"})
-    body = patched(mock_gorelo)[0].json
-    assert body["MobilePhone"] == "5555550100" and body["MobilePhoneCountryCode"] == "US"
-
-
-@pytest.mark.parametrize(
-    "phone, region, phone_key, region_key",
-    [
-        ("mobile_phone", "mobile_phone_country_code", "MobilePhone", "MobilePhoneCountryCode"),
-        ("office_phone", "office_phone_country_code", "OfficePhone", "OfficePhoneCountryCode"),
-    ],
-)
-async def test_a_new_phone_for_a_contact_with_no_region_needs_one_and_nothing_is_written(
-    server, mock_gorelo, phone, region, phone_key, region_key
-):
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: None}))
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, phone: "5555550100"})
-    assert text.startswith(f"{region}: {phone} needs an ISO region code (for example US or CA)")
-    assert f'pass {region}, for example "US" (no default is assumed)' in text
-    assert patched(mock_gorelo) == []
-    mock_gorelo.reset()
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: None}))
-    await call_tool(server, "update_contact", {"contact_id": 5, phone: "5555550100", region: "CA"})
-    body = patched(mock_gorelo)[0].json
-    assert body[phone_key] == "5555550100" and body[region_key] == "CA"
-
-
-async def test_clearing_only_the_region_of_a_filled_phone_is_a_local_error(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    text = await call_tool_error(
-        server, "update_contact",
-        {"contact_id": 5, "clear_fields": ["mobile_phone_country_code"]},
-    )
-    assert text.startswith("mobile_phone_country_code: mobile_phone needs an ISO region code")
-    assert "clear mobile_phone as well, or keep mobile_phone_country_code" in text
-    assert patched(mock_gorelo) == []
-
-
-async def test_a_phone_the_caller_did_not_touch_is_never_blocked_by_a_missing_region(server, mock_gorelo):
-    # legacy data: a phone with no region stored. A change to something else must still go through.
-    routed_update(mock_gorelo, record=contact_record(MobilePhone="5555550142", MobilePhoneCountryCode=None))
-    await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
-    body = patched(mock_gorelo)[0].json
-    # the region the contact does not have is left out of the body, never sent as an explicit null
-    assert body["MobilePhone"] == "5555550142" and "MobilePhoneCountryCode" not in body
-    assert None not in body.values()
-
-
-# --------------------------------------------------------------------------
-# update_contact: a region code stored without its phone
-# --------------------------------------------------------------------------
-
-# Gorelo answers HTTP 400, code 070101, PropertyName OfficePhone, "OfficePhone is required when OfficePhoneCountryCode is
-# provided" to an update of a contact that holds a region code and no phone. PATCH clears what it leaves out, the full
-# command copied the stored code, and Gorelo refuses a region code without its phone number, so ANY update of such a
-# contact failed. A code that comes from the stored record is now left out of the command and reported in a `note`; a code
-# the caller passes in the call is refused here, after the one read and before any write.
-
-FIRST_NAME_ONLY = {"contact_id": 5, "first_name": "Janet"}
-CLEARED_SENTENCE = "A stored region code with no phone is left out; the result's `note` names it."
+    assert patched(mock_gorelo)[0].json == {"MobilePhone": "5555550100"}
 
 
 @pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_a_stored_region_code_with_no_phone_is_left_out_of_the_command_and_reported_in_a_note(
+@pytest.mark.parametrize("stored", [None, "", "  "])
+async def test_a_new_phone_for_a_contact_with_no_region_needs_one_and_nothing_is_written(
+    server, mock_gorelo, phone, region, phone_key, region_key, note, stored
+):
+    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: stored}))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, phone: "5555550100"})
+    assert text.startswith(f"{region}: {phone} needs an ISO region code")
+    assert f'pass {region}, for example "US"' in text and patched(mock_gorelo) == []
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_clearing_only_the_region_of_a_filled_phone_is_a_local_error(
     server, mock_gorelo, phone, region, phone_key, region_key, note
 ):
-    record = contact_record(**{phone_key: None, region_key: "US"})
-    answer = contact_record(FirstName="Janet", **{phone_key: None, region_key: None})
-    routed_update(mock_gorelo, record=record, answer=answer)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", CONTACT_5), ("PATCH", CONTACT_5)]
-    body = patched(mock_gorelo)[0].json
-    assert phone_key not in body and region_key not in body  # neither the phone nor the code is sent
-    assert body == command(FirstName="Janet", **{phone_key: None, region_key: None})  # everything else is copied
-    assert result == {**answer, "note": note}  # Gorelo's record, plus the one key the tool added
-    assert region in result["note"] and "(was US)" in result["note"]
+    routed_update(mock_gorelo)
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": [region]})
+    assert text.startswith(f"{region}: {phone} needs an ISO region code") and f"clear {phone} as well, or keep {region}" in text
+    assert patched(mock_gorelo) == []
 
 
-async def test_two_stored_region_codes_with_no_phones_are_left_out_under_one_note(server, mock_gorelo):
-    record = contact_record(MobilePhone=None, MobilePhoneCountryCode="US", OfficePhone=None, OfficePhoneCountryCode="CA")
-    answer = contact_record(
-        FirstName="Janet", MobilePhone=None, MobilePhoneCountryCode=None, OfficePhone=None, OfficePhoneCountryCode=None
-    )  # Gorelo's answer shows both codes gone
-    routed_update(mock_gorelo, record=record, answer=answer)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    body = patched(mock_gorelo)[0].json
-    assert body == command(
-        FirstName="Janet", MobilePhone=None, MobilePhoneCountryCode=None, OfficePhone=None, OfficePhoneCountryCode=None
-    )
-    assert result == {**answer, "note": BOTH_NOTE}
-    assert len(mock_gorelo.requests) == 2
+async def test_a_pair_the_caller_does_not_touch_is_never_looked_at(server, mock_gorelo):
+    for pair in ({"MobilePhoneCountryCode": None}, {"MobilePhone": None}):  # a phone without a code, a code without a phone
+        forget(mock_gorelo)
+        routed_update(mock_gorelo, record=contact_record(**pair))
+        result = await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+        assert patched(mock_gorelo)[0].json == {"JobTitle": "CTO"} and "note" not in result
 
 
-@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "spaces"])
 @pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_a_blank_stored_phone_counts_as_empty(server, mock_gorelo, phone, region, phone_key, region_key, note, blank):
-    routed_update(
-        mock_gorelo,
-        record=contact_record(**{phone_key: blank, region_key: "US"}),
-        answer=contact_record(FirstName="Janet", **{phone_key: None, region_key: None}),
-    )
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    body = patched(mock_gorelo)[0].json
-    assert phone_key not in body and region_key not in body  # the blank phone is not sent either: the contact has no phone
-    assert body == command(FirstName="Janet", **{phone_key: None, region_key: None})
-    assert result["note"] == note
-
-
-@pytest.mark.parametrize("stored_region", [None, "US"], ids=["no-stored-code", "stored-code"])
-@pytest.mark.parametrize("stored_phone", [None, "", "   "], ids=["null", "empty", "blank"])
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_a_region_code_passed_for_a_contact_without_that_phone_is_refused_after_the_read_and_nothing_is_written(
-    server, mock_gorelo, phone, region, phone_key, region_key, note, stored_phone, stored_region
+async def test_a_region_code_passed_for_a_contact_without_that_phone_is_refused_after_the_read(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
 ):
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: stored_phone, region_key: stored_region}))
+    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: None}))
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, region: "CA"})
     assert text == (
         f"{region}: Gorelo refuses a region code without its phone number; pass {phone} too, or leave {region} out "
         f"(contact 5 would have no {phone} after this update)"
     )
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", CONTACT_5)]  # exactly one read, no PATCH
-
-
-@pytest.mark.parametrize("stored_region", [None, "US"], ids=["no-stored-code", "stored-code"])
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_the_phone_passed_with_its_region_code_is_sent_with_both_and_there_is_no_note(
-    server, mock_gorelo, phone, region, phone_key, region_key, note, stored_region
-):
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: stored_region}))
-    result = await call_tool(
-        server, "update_contact", {"contact_id": 5, phone: "5555550100", region: "CA"}
-    )
-    assert patched(mock_gorelo)[0].json == command(**{phone_key: "5555550100", region_key: "CA"})
-    assert "note" not in result
-
-
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_a_new_phone_takes_the_region_code_the_contact_holds_without_a_phone(
-    server, mock_gorelo, phone, region, phone_key, region_key, note
-):
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: "US"}))
-    result = await call_tool(server, "update_contact", {"contact_id": 5, phone: "5555550100"})
-    assert patched(mock_gorelo)[0].json == command(**{phone_key: "5555550100"})  # the stored "US" goes with it
-    assert "note" not in result
-
-
-async def test_a_stored_phone_with_its_stored_region_code_is_copied_unchanged_and_there_is_no_note(server, mock_gorelo):
-    routed_update(mock_gorelo)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    assert patched(mock_gorelo)[0].json == command(FirstName="Janet")
-    assert "note" not in result and result == contact_record()
-
-
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_clearing_a_phone_alone_takes_its_stored_region_code_with_it_and_says_so(
-    server, mock_gorelo, phone, region, phone_key, region_key, note
-):
-    # the phone would be gone and its code would stay: the same combination Gorelo refuses
-    routed_update(mock_gorelo, answer=contact_record(**{phone_key: None, region_key: None}))
-    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [phone]})
-    assert patched(mock_gorelo)[0].json == command(**{phone_key: None, region_key: None})
-    assert result["note"] == note
-
-
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_clearing_the_region_code_of_a_contact_without_that_phone_needs_no_note(
-    server, mock_gorelo, phone, region, phone_key, region_key, note
-):
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: "US"}))
-    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [region]})
-    assert patched(mock_gorelo)[0].json == command(**{phone_key: None, region_key: None})
-    assert "note" not in result
+    assert [r.method for r in mock_gorelo.requests] == ["GET"]
 
 
 @pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
@@ -1515,166 +1309,80 @@ async def test_a_region_code_passed_next_to_the_clear_of_its_phone_is_refused(
     server, mock_gorelo, phone, region, phone_key, region_key, note
 ):
     routed_update(mock_gorelo)
-    text = await call_tool_error(
-        server, "update_contact", {"contact_id": 5, region: "CA", "clear_fields": [phone]}
-    )
-    assert text.startswith(f"{region}: Gorelo refuses a region code without its phone number; pass {phone} too")
-    assert [r.method for r in mock_gorelo.requests] == ["GET"]
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, region: "CA", "clear_fields": [phone]})
+    assert text.startswith(f"{region}: Gorelo refuses a region code") and patched(mock_gorelo) == []
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_the_phone_passed_with_its_region_code_is_sent_with_both(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: None}))
+    result = await call_tool(server, "update_contact", {"contact_id": 5, phone: "5555550100", region: "CA"})
+    assert patched(mock_gorelo)[0].json == {phone_key: "5555550100", region_key: "CA"} and "note" not in result
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_a_new_phone_takes_the_region_code_the_contact_holds_without_a_phone(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo, record=contact_record(**{phone_key: None}))
+    await call_tool(server, "update_contact", {"contact_id": 5, phone: "5555550100"})
+    assert patched(mock_gorelo)[0].json == {phone_key: "5555550100"}
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_clearing_a_phone_alone_sends_null_for_both_and_notes_the_stored_code(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo)
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [phone]})
+    assert patched(mock_gorelo)[0].json == {phone_key: None, region_key: None}
+    assert result["note"] == note and result[region_key] is None
+
+
+async def test_clearing_both_phones_gives_one_note(server, mock_gorelo):
+    routed_update(mock_gorelo, record=contact_record(OfficePhoneCountryCode="CA"))
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": ["mobile_phone", "office_phone"]})
+    assert result["note"] == BOTH_NOTE
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_clearing_a_phone_with_no_stored_code_or_naming_the_code_adds_no_note(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo, record=contact_record(**{region_key: None}))
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [phone]})
+    assert patched(mock_gorelo)[0].json == {phone_key: None, region_key: None} and "note" not in result
+    forget(mock_gorelo)
+    routed_update(mock_gorelo)
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [phone, region]})
+    assert patched(mock_gorelo)[0].json == {phone_key: None, region_key: None} and "note" not in result
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_clearing_the_code_of_a_contact_without_that_phone_sends_only_the_code(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo, record=contact_record(**{phone_key: None}))
+    result = await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": [region]})
+    assert patched(mock_gorelo)[0].json == {region_key: None} and "note" not in result
 
 
 async def test_create_and_update_refuse_a_lone_region_code_in_the_same_words(server, mock_gorelo):
     created = await call_tool_error(server, "create_contact", {**REQUIRED_FOUR, "office_phone_country_code": "US"})
     routed_update(mock_gorelo, record=contact_record(OfficePhone=None, OfficePhoneCountryCode=None))
-    updated = await call_tool_error(
-        server, "update_contact", {"contact_id": 5, "office_phone_country_code": "US"}
-    )
-    assert updated.startswith(created) and updated != created  # the update adds which contact and why
-
-
-async def test_the_secondary_email_list_travels_with_the_command_that_leaves_a_stale_region_code_out(server, mock_gorelo):
-    routed_update(
-        mock_gorelo,
-        record=contact_record(OfficePhone=None, OfficePhoneCountryCode="US"),
-        answer=contact_record(FirstName="Janet", OfficePhone=None, OfficePhoneCountryCode=None),
-    )
-    result = await call_tool(
-        server, "update_contact", {"contact_id": 5, "first_name": "Janet", "secondary_email": ["a@example.invalid"]}
-    )
-    assert patched(mock_gorelo)[0].json == command(
-        FirstName="Janet", OfficePhone=None, OfficePhoneCountryCode=None, SecondaryEmail=["a@example.invalid"]
-    )
-    assert result["note"] == OFFICE_NOTE
-
-
-async def test_a_contact_with_a_stale_region_code_is_updated_without_a_secondary_email_decision(server, mock_gorelo):
-    # the case of a stale region code, now with nothing to decide about secondary emails: one read, one write, no SecondaryEmail
-    routed_update(
-        mock_gorelo,
-        record=contact_record(OfficePhone=None, OfficePhoneCountryCode="US"),
-        answer=contact_record(FirstName="Janet", OfficePhone=None, OfficePhoneCountryCode=None),
-    )
-    result = await call_tool(server, "update_contact", {"contact_id": 5, "first_name": "Janet"})
-    assert [(r.method, r.path) for r in mock_gorelo.requests] == [("GET", CONTACT_5), ("PATCH", CONTACT_5)]
-    assert patched(mock_gorelo)[0].json == command(FirstName="Janet", OfficePhone=None, OfficePhoneCountryCode=None)
-    assert result["note"] == OFFICE_NOTE
-
-
-# The note is built from Gorelo's ANSWER, not from what was sent: a code is called cleared only when the answer shows that
-# field null or blank. When the answer still shows the code the note says so, and the tool does not raise (the PATCH was
-# answered 2xx with a record).
-STILL_SHOWN = {
-    "mobile_phone_country_code": (
-        "mobile_phone_country_code (was US) was left out of the update, but Gorelo's answer still shows it; "
-        "check with get_contact."
-    ),
-    "office_phone_country_code": (
-        "office_phone_country_code (was US) was left out of the update, but Gorelo's answer still shows it; "
-        "check with get_contact."
-    ),
-}
-
-
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-async def test_the_note_does_not_say_cleared_when_the_answer_still_shows_the_code(
-    server, mock_gorelo, phone, region, phone_key, region_key, note
-):
-    record = contact_record(**{phone_key: None, region_key: "US"})
-    answer = contact_record(FirstName="Janet", **{phone_key: None, region_key: "US"})  # Gorelo kept the code
-    routed_update(mock_gorelo, record=record, answer=answer)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)  # no error
-    assert patched(mock_gorelo)[0].json == command(FirstName="Janet", **{phone_key: None, region_key: None})
-    assert result == {**answer, "note": STILL_SHOWN[region]}
-    assert "cleared" not in result["note"]
-
-
-@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
-@pytest.mark.parametrize("blank", [None, "", "   "], ids=["null", "empty", "spaces"])
-async def test_the_note_says_cleared_when_the_answer_shows_the_code_null_or_blank(
-    server, mock_gorelo, phone, region, phone_key, region_key, note, blank
-):
-    answer = contact_record(FirstName="Janet", **{phone_key: None, region_key: blank})
-    routed_update(mock_gorelo, record=contact_record(**{phone_key: None, region_key: "US"}), answer=answer)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    assert result["note"] == note
-
-
-async def test_one_code_cleared_and_one_still_shown_get_one_note_that_tells_them_apart(server, mock_gorelo):
-    record = contact_record(MobilePhone=None, MobilePhoneCountryCode="US", OfficePhone=None, OfficePhoneCountryCode="CA")
-    answer = contact_record(
-        FirstName="Janet", MobilePhone=None, MobilePhoneCountryCode=None, OfficePhone=None, OfficePhoneCountryCode="CA"
-    )
-    routed_update(mock_gorelo, record=record, answer=answer)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    assert result["note"] == (
-        MOBILE_NOTE + " office_phone_country_code (was CA) was left out of the update, but Gorelo's answer still shows it; "
-        "check with get_contact."
-    )
-
-
-async def test_two_codes_that_the_answer_still_shows_are_named_together(server, mock_gorelo):
-    record = contact_record(MobilePhone=None, MobilePhoneCountryCode="US", OfficePhone=None, OfficePhoneCountryCode="CA")
-    routed_update(mock_gorelo, record=record, answer=record)
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    assert result["note"] == (
-        "mobile_phone_country_code (was US) and office_phone_country_code (was CA) were left out of the update, but "
-        "Gorelo's answer still shows them; check with get_contact."
-    )
-
-
-async def test_an_answer_that_does_not_show_the_field_does_not_claim_it_was_cleared(server, mock_gorelo):
-    record = contact_record(OfficePhone=None, OfficePhoneCountryCode="US")
-    routed_update(mock_gorelo, record=record, answer=only(record, "OfficePhoneCountryCode"))
-    result = await call_tool(server, "update_contact", FIRST_NAME_ONLY)
-    assert result["note"] == (
-        "office_phone_country_code (was US) was left out of the update, but Gorelo's answer does not show it; "
-        "check with get_contact."
-    )
-
-
-async def test_a_new_phone_still_needs_its_region_code_when_the_other_pair_holds_a_stale_one(server, mock_gorelo):
-    routed_update(
-        mock_gorelo,
-        record=contact_record(MobilePhone=None, MobilePhoneCountryCode=None, OfficePhone=None, OfficePhoneCountryCode="US"),
-    )
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "mobile_phone": "5555550100"})
-    assert text.startswith("mobile_phone_country_code: mobile_phone needs an ISO region code (for example US or CA)")
-    assert patched(mock_gorelo) == []  # nothing is written, the stale office code included
-
-
-@pytest.mark.parametrize("answer", [True, None, {}, []], ids=["boolean", "null", "empty-object", "empty-list"])
-async def test_when_the_write_answers_without_a_record_the_dropped_code_adds_no_note_and_the_error_is_the_old_one(
-    server, mock_gorelo, answer
-):
-    mock_gorelo.on("GET", CONTACT_5, envelope(contact_record(OfficePhone=None, OfficePhoneCountryCode="US")))
-    mock_gorelo.on("PATCH", CONTACT_5, envelope(answer))
-    text = await call_tool_error(server, "update_contact", FIRST_NAME_ONLY)
-    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]
-    assert "OfficePhoneCountryCode" not in patched(mock_gorelo)[0].json  # the PATCH did go out without the stale code
-    assert text.startswith(
-        "Gorelo returned an unexpected response for update_contact: PATCH /v1/contacts/{contactId}: "
-        "expected Data to be a non-empty object but got "
-    )
-    assert "the write may have been applied, so verify it with a read before repeating it" in text
-    assert "cleared" not in text and "office_phone_country_code" not in text
-
-
-def test_the_update_docstring_says_a_stored_region_code_with_no_phone_is_left_out_and_reported():
-    doc = flat(contacts_module.update_contact.__doc__)
-    assert CLEARED_SENTENCE in doc
-    assert doc.index(CLEARED_SENTENCE) < doc.index("Side effects:")  # the side effects stay last, as the template has it
-
-
-async def test_the_update_description_the_model_sees_has_the_sentence_and_stays_within_the_cap(server):
-    tool = next(t for t in await list_tools(server) if t.name == "update_contact")
-    assert CLEARED_SENTENCE in flat(tool.description)
-    assert len(tool.description) <= 900  # MAX_TOOL_DESCRIPTION_CHARS of tests/test_integration.py
+    updated = await call_tool_error(server, "update_contact", {"contact_id": 5, "office_phone_country_code": "US"})
+    assert updated == created + " (contact 5 would have no office_phone after this update)"
 
 
 def test_the_module_text_explains_the_region_code_rule():
     doc = flat(contacts_module.__doc__)
-    assert "Gorelo refuses a region code without its phone number" in doc and "code 070101" in doc
-    assert "left OUT of the command" in doc and "`note`" in doc
-    assert "built from Gorelo's ANSWER, not from what was sent" in doc
+    for fragment in (
+        "null MobilePhone alone answers 200 and LEAVES the region code behind", "null region while the phone stays is a 400",
+        "clearing a phone also sends null for its region code", "A pair this call does not touch is never looked at",
+    ):
+        assert fragment in doc, fragment
 
 
 # --------------------------------------------------------------------------
@@ -1696,48 +1404,14 @@ async def test_a_record_without_data_stops_at_the_read(server, mock_gorelo):
     assert [r.method for r in mock_gorelo.requests] == ["GET"]
 
 
-@pytest.mark.parametrize("key", ["MobilePhone", "JobTitle", "ClientId", "FirstName", "LocationId", "Description"])
-async def test_a_record_missing_a_field_it_would_have_to_copy_is_refused_before_the_write(server, mock_gorelo, key):
-    routed_update(mock_gorelo, record=only(contact_record(), key))
+@pytest.mark.parametrize(
+    "record, found",
+    [(only(contact_record(), "Id"), "no Id"), (contact_record(contact_id=6), "contact 6")],
+)
+async def test_a_record_that_is_not_the_contact_is_refused(server, mock_gorelo, record, found):
+    routed_update(mock_gorelo, record=record)
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert text.startswith("Gorelo returned an unexpected response for update_contact: GET /v1/contacts/{contactId}: the contact record has no " + key)
-    assert (
-        "refusing to send an update built from it, because Gorelo clears the phone, region code, job title, department, time "
-        "zone and description fields that an update leaves out, so a record that lacks one of its fields cannot be copied safely"
-    ) in text
-    assert "replaces the whole contact" not in text
-    assert patched(mock_gorelo) == []
-
-
-async def test_every_missing_field_is_listed_at_once(server, mock_gorelo):
-    routed_update(mock_gorelo, record=only(contact_record(), "MobilePhone", "OfficePhone", "TimeZone"))
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert "the contact record has no MobilePhone, OfficePhone, TimeZone;" in text
-
-
-async def test_a_missing_field_does_not_matter_when_the_caller_supplies_that_field(server, mock_gorelo):
-    routed_update(mock_gorelo, record=only(contact_record(), "MobilePhone"))
-    await call_tool(server, "update_contact", {"contact_id": 5, "mobile_phone": "5555550100"})
-    assert patched(mock_gorelo)[0].json["MobilePhone"] == "5555550100"
-
-
-async def test_a_missing_field_does_not_matter_when_the_caller_clears_that_field(server, mock_gorelo):
-    routed_update(mock_gorelo, record=only(contact_record(), "JobTitle"))
-    await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": ["job_title"]})
-    assert "JobTitle" not in patched(mock_gorelo)[0].json
-
-
-async def test_a_record_without_an_id_is_refused(server, mock_gorelo):
-    routed_update(mock_gorelo, record=only(contact_record(), "Id"))
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert "the contact record has no Id" in text
-    assert patched(mock_gorelo) == []
-
-
-async def test_a_record_for_another_contact_is_refused(server, mock_gorelo):
-    routed_update(mock_gorelo, record=contact_record(contact_id=6))
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert "asked for contact 5 but Gorelo returned contact 6; refusing to update" in text
+    assert f"asked for contact 5 but Gorelo returned {found}; refusing to update" in text
     assert patched(mock_gorelo) == []
 
 
@@ -1750,91 +1424,247 @@ async def test_a_record_that_is_not_an_object_is_refused_before_the_write(server
     assert [r.method for r in mock_gorelo.requests] == ["GET"]
 
 
-async def test_a_contact_with_no_client_cannot_be_updated_and_nothing_is_written(server, mock_gorelo):
-    routed_update(mock_gorelo, record=contact_record(ClientId=None))
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert text.startswith("contact_id: contact 5 has no client in Gorelo (ClientId is null)")
-    assert "cannot attach a contact to a client" in text
-    assert patched(mock_gorelo) == []
-
-
-@pytest.mark.parametrize(
-    "param, key, value",
-    [
-        ("first_name", "FirstName", "Janet"),
-        ("last_name", "LastName", "Smith"),
-        ("primary_email", "PrimaryEmail", "janet@example.invalid"),
-    ],
-)
-async def test_a_contact_with_no_value_for_a_required_field_is_refused_unless_the_caller_gives_one(
-    server, mock_gorelo, param, key, value
-):
-    # the five required fields are always sent with a value, never null and never left out. A record that has
-    # none for one of them (and a caller who gave none) is refused locally, naming the parameter to pass.
-    routed_update(mock_gorelo, record=contact_record(**{key: None}))
-    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert text.startswith(f"{param}: contact 5 has no ")
-    assert f"in Gorelo and Gorelo's update requires one; pass {param} with the value it should have" in text
-    assert patched(mock_gorelo) == []
-    mock_gorelo.reset()
-    routed_update(mock_gorelo, record=contact_record(**{key: None}))
-    await call_tool(server, "update_contact", {"contact_id": 5, param: value})
-    body = patched(mock_gorelo)[0].json
-    assert body[key] == value and None not in body.values()
-
-
-SPARSE_RECORD = {
-    "LocationId": None, "MobilePhone": None, "MobilePhoneCountryCode": None, "OfficePhone": None,
-    "OfficePhoneCountryCode": None, "JobTitle": None, "Department": None, "TimeZone": None, "Description": None,
-}
-
-
-@pytest.mark.parametrize(
-    "record_values",
-    [
-        pytest.param({}, id="full-record"),
-        pytest.param(SPARSE_RECORD, id="every-optional-field-null"),
-        pytest.param({"JobTitle": None, "Department": None}, id="two-fields-null"),
-        pytest.param({"MobilePhone": None, "MobilePhoneCountryCode": None, "LocationId": None}, id="phone-and-location-null"),
-        pytest.param({"JobTitle": "", "Description": ""}, id="empty-strings-are-values-not-nulls"),
-    ],
-)
-@pytest.mark.parametrize(
-    "extra",
-    [
-        pytest.param({"job_title": "CTO"}, id="change-one"),
-        pytest.param({"clear_fields": ["department", "description"]}, id="clear-two"),
-        pytest.param({"clear_fields": list(contacts_module.CLEARABLE_FIELDS)}, id="clear-all"),
-        pytest.param({"job_title": "CTO", "clear_fields": ["department"]}, id="change-and-clear"),
-        pytest.param({"secondary_email": ["a@example.invalid"]}, id="secondary-email-list"),
-        pytest.param({"secondary_email": []}, id="secondary-email-erased-explicitly"),
-    ],
-)
-async def test_the_body_never_carries_a_null_whatever_the_record_and_the_clearing(server, mock_gorelo, record_values, extra):
-    # as a matrix: a copied null is omitted, a cleared field is omitted, an empty string is kept, the required
-    # fields are always present with values, and no value of the body is ever null
-    record = contact_record(**record_values)
-    routed_update(mock_gorelo, record=record)
-    await call_tool(server, "update_contact", {"contact_id": 5, **extra})
-    body = patched(mock_gorelo)[0].json  # patched() already asserts: no null anywhere, the four required fields present
-    expected = {}
-    expected.update({k: v for k, v in record.items() if k in contacts_module.COPIED_FIELDS and v is not None})
-    for param in extra.get("clear_fields", []):
-        expected.pop(contacts_module.UPDATE_FIELD_MAP[param], None)
-    if "job_title" in extra:
-        expected["JobTitle"] = extra["job_title"]
-    if "secondary_email" in extra:
-        expected["SecondaryEmail"] = extra["secondary_email"]
-    assert body == expected
-    assert REQUIRED_KEYS <= set(body) and None not in body.values()
-    assert isinstance(body.get("SecondaryEmail", []), list)  # an erased list is [], not null
-
-
-async def test_an_id_that_arrives_as_a_string_in_the_record_still_matches(server, mock_gorelo):
+async def test_an_id_that_arrives_as_a_string_in_the_record_and_the_answer_still_matches(server, mock_gorelo):
     routed_update(mock_gorelo, record=contact_record(contact_id="5"))
     await call_tool(server, "update_contact", {"contact_id": 5, "department": "Ops"})
-    assert "ContactId" not in patched(mock_gorelo)[0].json  # the contact id is in the path only
     assert patched(mock_gorelo)[0].path == CONTACT_5
+
+
+# --------------------------------------------------------------------------
+# update_contact: checking the answer
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer, fragment",
+    [
+        (contact_record(contact_id=77), "is the record of contact 77, not of contact 5"),
+        (only(contact_record(), "Id"), "does not carry the Id 5"),
+        (contact_record(contact_id=True), "does not carry the Id 5"),
+    ],
+)
+async def test_an_answer_that_is_not_this_contact_is_a_write_unconfirmed_error(server, mock_gorelo, answer, fragment):
+    routed_update(mock_gorelo, answer=answer)
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+    assert fragment in text and "may have been applied" in text and "get_contact" in text
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]
+
+
+async def test_a_new_id_in_the_answer_says_the_contact_may_have_been_replaced(server, mock_gorelo):
+    routed_update(mock_gorelo, answer=contact_record(contact_id=77))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+    assert "Gorelo may have deactivated contact 5 and created contact 77" in text
+
+
+@pytest.mark.parametrize(
+    "param, key, before",
+    [
+        ("first_name", "FirstName", "Jane"),
+        ("last_name", "LastName", "Doe"),
+        ("primary_email", "PrimaryEmail", "jane.doe@example.invalid"),
+        ("location_id", "LocationId", 9001),
+        ("mobile_phone", "MobilePhone", "5555550142"),
+        ("mobile_phone_country_code", "MobilePhoneCountryCode", "US"),
+        ("office_phone", "OfficePhone", "5555550199"),
+        ("office_phone_country_code", "OfficePhoneCountryCode", "US"),
+        ("department", "Department", "IT"),
+        ("time_zone", "TimeZone", "UTC"),
+        ("description", "Description", "Notes"),
+    ],
+)
+@pytest.mark.parametrize("after", [None, "changed"])
+async def test_a_field_the_caller_did_not_change_must_not_differ_in_the_answer(
+    server, mock_gorelo, param, key, before, after
+):
+    routed_update(mock_gorelo, answer=contact_record(JobTitle="CTO", **{key: after}))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+    assert f"{param} was not in this call but differs from the value read before it" in text
+    assert f"{param}: {json.dumps(before)}" in text  # the previous value, so it can be put back
+    assert "may have been applied" in text and "get_contact(contact_id=5)" in text and "CTO" not in text
+
+
+async def test_null_and_blank_are_the_same_for_a_field_that_was_empty(server, mock_gorelo):
+    routed_update(mock_gorelo, record=contact_record(Department=None, Description=""), answer=contact_record(JobTitle="CTO", Department="", Description=None))
+    await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+
+
+@pytest.mark.parametrize("shown", ["Engineer", "x"])
+async def test_a_cleared_field_that_is_not_empty_is_unconfirmed(server, mock_gorelo, shown):
+    routed_update(mock_gorelo, answer=contact_record(JobTitle=shown))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": ["job_title"]})
+    assert "job_title was to be cleared but is not empty" in text and 'job_title: "Engineer"' in text
+
+
+async def test_a_cleared_field_the_answer_does_not_show_is_unconfirmed(server, mock_gorelo):
+    routed_update(mock_gorelo, answer=only(contact_record(), "JobTitle"))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": ["job_title"]})
+    assert "job_title was to be cleared but the answer does not show it" in text
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_a_region_code_that_survives_the_clear_of_its_phone_is_unconfirmed(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo, answer=contact_record(**{phone_key: None}))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": [phone]})
+    assert f"{region} was to be cleared but is not empty" in text and f'{region}: "US"' in text
+
+
+@pytest.mark.parametrize("phone, region, phone_key, region_key, note", PHONE_PAIR_CASES)
+async def test_gorelo_may_rewrite_a_phone_the_caller_changed_but_not_erase_it_or_its_code(
+    server, mock_gorelo, phone, region, phone_key, region_key, note
+):
+    routed_update(mock_gorelo, answer=contact_record(**{phone_key: "0555 555 0100", region_key: "CA"}))
+    await call_tool(server, "update_contact", {"contact_id": 5, phone: "555550100"})  # no error: both are filled
+    for answer, fragment in (
+        (contact_record(**{phone_key: None}), f"{phone} was sent but the answer shows it empty"),
+        (contact_record(**{region_key: None}), f"{region} was not in this call but differs"),
+    ):
+        forget(mock_gorelo)
+        routed_update(mock_gorelo, answer=answer)
+        assert fragment in await call_tool_error(server, "update_contact", {"contact_id": 5, phone: "555550100"})
+
+
+async def test_tags_and_other_problems_are_reported_together(server, mock_gorelo):
+    routed_update(mock_gorelo, record=contact_record(TagIds=[2]), answer=contact_record(TagIds=[2], Department="Other"))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "tag_ids": [8]})
+    assert "TagIds differ" in text and "department was not in this call" in text and "tag_ids: [2]" in text
+
+
+def test_a_contact_change_error_keeps_the_previous_values_out_of_the_log(caplog):
+    secret = "previous-private-note"
+    record, answer = contact_record(Description=secret), contact_record(Description="other")
+    with pytest.raises(contacts_module.ContactChangeError) as caught:
+        contacts_module._check_answer(5, record, {"JobTitle": "Engineer"}, answer)
+    error = caught.value
+    assert secret in str(error) and (error.kind, error.write_unconfirmed, error.op_key) == (
+        "shape", True, "PATCH /v1/contacts/{contactId}"
+    )
+    assert PRIVATE_LOG_ATTRIBUTE == "log_summary"
+    assert error.log_summary == (
+        "PATCH /v1/contacts/{contactId} on contact 5: the answer does not confirm description; previous values withheld "
+        "from the log"
+    )
+    clone = copy.copy(error)
+    assert type(clone) is contacts_module.ContactChangeError and clone.log_summary == error.log_summary
+    try:
+        raise ToolError(str(error)) from error
+    except ToolError:
+        log = logging.LogRecord("fastmcp", logging.ERROR, __file__, 1, "Error calling tool 'update_contact'", None, sys.exc_info())
+    LogValueFilter().filter(log)
+    assert log.exc_info is None and secret not in log.getMessage()
+    assert log.getMessage() == f"Error calling tool 'update_contact' [{error.log_summary}]"
+
+
+@pytest.mark.parametrize("name", ["ClientId", "FirstName", "LastName", "PrimaryEmail"])
+async def test_a_400_asking_for_a_former_required_field_says_the_old_contract_is_back(server, mock_gorelo, name):
+    mock_gorelo.on("GET", CONTACT_5, envelope(contact_record()))
+    mock_gorelo.on("PATCH", CONTACT_5, error_envelope(400, [("070101", f"{name} is required", name)]))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "X"})
+    assert "contract before 2026-12-04" in text and "Nothing was written" in text and f"{name} is required" in text
+    assert text.endswith(f"[trace {TEST_TRACE_ID}]")
+
+
+async def test_a_400_about_a_field_that_was_sent_is_an_ordinary_rejection(server, mock_gorelo):
+    mock_gorelo.on("GET", CONTACT_5, envelope(contact_record()))
+    mock_gorelo.on("PATCH", CONTACT_5, error_envelope(400, [("070101", "FirstName is required", "FirstName")]))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "first_name": "Janet"})
+    assert "contract before" not in text and "first_name: FirstName is required" in text
+
+
+@pytest.mark.parametrize(
+    "stored, shown",
+    [([3, 7], [3]), ([3, 7], []), ([3, 7], None), ([], [4]), ([3], "3")],
+)
+async def test_tags_the_call_did_not_send_must_not_change(server, mock_gorelo, stored, shown):
+    routed_update(mock_gorelo, record=contact_record(TagIds=stored), answer=contact_record(JobTitle="CTO", TagIds=shown))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+    assert "tag_ids was not in this call but TagIds differ" in text
+    assert ("tag_ids: " + (json.dumps(stored))) in text
+
+
+async def test_tags_in_another_order_and_an_alias_written_another_way_are_unchanged(server, mock_gorelo):
+    routed_update(
+        mock_gorelo,
+        record=contact_record(TagIds=[3, 7], Alias="a@example.invalid,b@example.invalid"),
+        answer=contact_record(JobTitle="CTO", TagIds=[7, 3], Alias="B@Example.invalid, a@example.invalid"),
+    )
+    await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+
+
+@pytest.mark.parametrize(
+    "stored, shown",
+    [("a@example.invalid", None), ("a@example.invalid", "b@example.invalid"), (None, "a@example.invalid")],
+)
+async def test_secondary_emails_the_call_did_not_send_must_not_change(server, mock_gorelo, stored, shown):
+    routed_update(mock_gorelo, record=contact_record(Alias=stored), answer=contact_record(JobTitle="CTO", Alias=shown))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+    assert "secondary_email was not in this call but Alias differs" in text
+    assert ("secondary_email: empty" if stored is None else f'secondary_email: "{stored}"') in text
+
+
+@pytest.mark.parametrize("shown", [None, "8", {}, "missing"])
+@pytest.mark.parametrize("sent", [[], [8]])
+async def test_tag_ids_sent_need_a_list_in_the_answer(server, mock_gorelo, sent, shown):
+    answer = only(contact_record(), "TagIds") if shown == "missing" else contact_record(TagIds=shown)
+    routed_update(mock_gorelo, answer=answer)
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "tag_ids": sent})
+    assert "TagIds differ from the tag_ids that were sent" in text and "tag_ids: [3, 7]" in text
+
+
+SENT_VALUES = [
+    ("first_name", "FirstName", "Janet"),
+    ("last_name", "LastName", "Smith"),
+    ("primary_email", "PrimaryEmail", "janet@example.invalid"),
+    ("location_id", "LocationId", 9002),
+    ("job_title", "JobTitle", "CTO"),
+    ("department", "Department", "Ops"),
+    ("time_zone", "TimeZone", "America/New_York"),
+    ("description", "Description", "New notes"),
+]
+
+
+@pytest.mark.parametrize("param, key, value", SENT_VALUES)
+@pytest.mark.parametrize("shown", ["stored", None, "missing"])
+async def test_a_sent_value_the_answer_does_not_show_is_unconfirmed(server, mock_gorelo, param, key, value, shown):
+    if shown == "missing":
+        answer = only(contact_record(), key)
+    else:
+        answer = contact_record() if shown == "stored" else contact_record(**{key: None})
+    routed_update(mock_gorelo, answer=answer)
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, param: value})
+    assert f"{param} was sent but the answer does not show it as sent" in text
+    assert f"{param}: {json.dumps(contact_record()[key])}" in text and str(value) not in text
+
+
+@pytest.mark.parametrize(
+    "param, key, sent, shown",
+    [
+        ("job_title", "JobTitle", "  CTO ", "CTO"),
+        ("description", "Description", "Notes two\n", "Notes two"),
+        ("first_name", "FirstName", "Janet", " Janet "),
+        ("primary_email", "PrimaryEmail", " Janet@Example.invalid", "janet@example.invalid"),
+    ],
+)
+async def test_surrounding_whitespace_and_the_case_of_the_email_are_tolerated(server, mock_gorelo, param, key, sent, shown):
+    routed_update(mock_gorelo, answer=contact_record(**{key: shown}))
+    await call_tool(server, "update_contact", {"contact_id": 5, param: sent})
+
+
+async def test_the_case_of_another_text_is_not_tolerated(server, mock_gorelo):
+    routed_update(mock_gorelo, answer=contact_record(JobTitle="cto"))
+    assert "job_title was sent" in await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
+
+
+@pytest.mark.parametrize("name", ["ClientId", "FirstName", "LastName", "PrimaryEmail"])
+async def test_a_temporary_contact_gets_gorelos_own_error_not_the_old_contract_message(server, mock_gorelo, name):
+    mock_gorelo.on("GET", CONTACT_5, envelope(contact_record(ClientId=None)))
+    mock_gorelo.on("PATCH", CONTACT_5, error_envelope(400, [("070101", f"{name} is required", name)]))
+    text = await call_tool_error(server, "update_contact", {"contact_id": 5, "job_title": "X"})
+    assert "contract before" not in text and "needs an update" not in text and f"{name} is required" in text
+    assert "Contact 5 has no client in Gorelo (ClientId is null: a temporary contact). Nothing was written." in text
+    assert text.endswith(f"[trace {TEST_TRACE_ID}]")
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]  # no refusal before the write
 
 
 # --------------------------------------------------------------------------
@@ -1989,7 +1819,7 @@ async def test_an_explicit_null_for_every_optional_parameter_is_still_accepted(s
         server, "update_contact",
         {"contact_id": 5, **nulls, "job_title": "CTO", "secondary_email": None},
     )
-    assert patched(mock_gorelo)[0].json == command(JobTitle="CTO")
+    assert patched(mock_gorelo)[0].json == {"JobTitle": "CTO"}
     mock_gorelo.on("GET", CONTACTS, paged_envelope([contact_record()]))
     await call_tool(
         server, "list_contacts",
@@ -2118,7 +1948,7 @@ async def test_update_contact_without_tag_ids_sends_no_tagids_even_when_the_cont
     routed_update(mock_gorelo, record=contact_record(TagIds=[2, 9]))
     await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "CTO"})
     body = patched(mock_gorelo)[0].json
-    assert "TagIds" not in body and body == command(JobTitle="CTO")
+    assert body == {"JobTitle": "CTO"}
 
 
 async def test_update_contact_of_a_contact_with_no_tags_sends_no_tagids(server, mock_gorelo):
@@ -2130,7 +1960,7 @@ async def test_update_contact_of_a_contact_with_no_tags_sends_no_tagids(server, 
 async def test_update_contact_with_tag_ids_sends_that_list_instead_of_the_stored_one(server, mock_gorelo):
     routed_update(mock_gorelo, record=contact_record(TagIds=[2, 9]), answer=contact_record(TagIds=[4, 5]))
     result = await call_tool(server, "update_contact", {"contact_id": 5, "tag_ids": [5, 4]})
-    assert patched(mock_gorelo)[0].json == command(TagIds=[5, 4])
+    assert patched(mock_gorelo)[0].json == {"TagIds": [5, 4]}
     assert result["TagIds"] == [4, 5]
 
 
@@ -2144,7 +1974,7 @@ async def test_update_contact_with_an_empty_tag_ids_clears_every_tag_with_an_exp
     routed_update(mock_gorelo, record=contact_record(TagIds=[2, 9]), answer=contact_record(TagIds=[]))
     result = await call_tool(server, "update_contact", {"contact_id": 5, "tag_ids": []})
     body = patched(mock_gorelo)[0].json
-    assert body == command(TagIds=[]) and body["TagIds"] == []
+    assert body == {"TagIds": []}
     assert result["TagIds"] == []
 
 
@@ -2152,7 +1982,7 @@ async def test_update_contact_clear_fields_never_touches_the_tags(server, mock_g
     routed_update(mock_gorelo, record=contact_record(TagIds=[2, 9]))
     await call_tool(server, "update_contact", {"contact_id": 5, "clear_fields": ["job_title"]})
     body = patched(mock_gorelo)[0].json
-    assert "TagIds" not in body and "JobTitle" not in body
+    assert body == {"JobTitle": None}
     text = await call_tool_error(server, "update_contact", {"contact_id": 5, "clear_fields": ["tag_ids"]})
     assert "clear_fields" in text and len(patched(mock_gorelo)) == 1
 
@@ -2182,18 +2012,18 @@ async def test_update_contact_answer_that_shows_other_tags_is_a_write_unconfirme
 async def test_update_contact_ignores_the_tagids_of_the_record_whatever_its_shape(server, mock_gorelo):
     # the stored tags are never copied, so a record without TagIds, or with an odd one, is no reason to refuse
     mock_gorelo.on("GET", CONTACT_5, envelope(only(contact_record(), "TagIds")))
-    mock_gorelo.on("PATCH", CONTACT_5, envelope(contact_record(TagIds=[4])))
+    mock_gorelo.on("PATCH", CONTACT_5, envelope(contact_record(JobTitle="X", TagIds=[4])))
     await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "X"})
     assert "TagIds" not in patched(mock_gorelo)[0].json
-    mock_gorelo.requests.clear()
+    forget(mock_gorelo)
     routed_update(mock_gorelo, record=contact_record(TagIds="3,7"))
     await call_tool(server, "update_contact", {"contact_id": 5, "job_title": "X"})
     assert "TagIds" not in patched(mock_gorelo)[0].json
     # given tag_ids, the list is sent as the caller gave it
-    mock_gorelo.requests.clear()
+    forget(mock_gorelo)
     routed_update(mock_gorelo, record=contact_record(), answer=contact_record(TagIds=[4]))
     await call_tool(server, "update_contact", {"contact_id": 5, "tag_ids": [4]})
-    assert patched(mock_gorelo)[0].json == command(TagIds=[4])
+    assert patched(mock_gorelo)[0].json == {"TagIds": [4]}
 
 
 async def test_the_tag_and_location_ids_name_the_tool_that_resolves_them(server):
@@ -2432,3 +2262,344 @@ async def test_delete_contact_cannot_reach_any_other_operation(gated_server, moc
     await call_tool(gated_server, "delete_contact", DELETE_ARGS)
     assert {r.method for r in mock_gorelo.requests} == {"GET", "DELETE"}
     assert {r.path for r in mock_gorelo.requests} == {CONTACT_5}
+
+
+def test_rewritten_line_endings_do_not_make_a_sent_text_look_unconfirmed():
+    from tools.contacts import _shown_as_sent
+
+    assert _shown_as_sent("description", "one\r\ntwo\n", "one\ntwo")
+    assert _shown_as_sent("description", "one\ntwo", "one\r\ntwo")
+    assert not _shown_as_sent("description", "one\ntwo", "one two")
+
+
+# --------------------------------------------------------------------------
+# Contract 533e6ec8e09e (release 1.7.3): create_contact_tag and update_contact_tag (published text only, nothing probed live)
+# --------------------------------------------------------------------------
+
+TAG_9 = "/v1/contacts/tags/9"
+
+
+def tag_row(tag_id=9, name="Board", description="Board members", priority=2, **extra):
+    return {
+        "Id": tag_id, "Name": name, "Description": description, "RaiseTicketPriorityId": priority,
+        "CreatedOn": "2026-12-08T10:00:00Z", "UpdatedOn": None, **extra,
+    }
+
+
+def test_the_tag_ops_and_commands_are_in_the_spec_index_as_the_tools_use_them(spec_index):
+    create = spec_index.op("POST /v1/contacts/tags")
+    update = spec_index.op("PATCH /v1/contacts/tags/{tagId}")
+    assert set(create.body["fields"]) == {"Name", "Description", "RaiseTicketPriorityId"} == set(update.body["fields"])
+    assert set(contacts_module.CREATE_TAG_MAP.values()) == set(create.body["fields"])
+    assert update.path_params["tagId"]["type"] == "integer"
+    assert create.paged is False and update.paged is False
+    row = spec_index.schemas["ContactTagListItemModel"]["fields"]
+    assert row["RaiseTicketPriorityId"]["nullable"] is True
+
+
+def test_the_tag_tools_texts_say_what_the_brief_says():
+    create = flat(contacts_module.create_contact_tag.__doc__)
+    assert "CANNOT be deleted through this server or the API" in create and "do not create test tags casually" in create
+    assert "never lowers one" in create and "when its main contact changes to a contact with the tag" in create and "409" in create
+    update = flat(contacts_module.update_contact_tag.__doc__)
+    assert "name cannot be cleared" in update.lower() and "built-in tags cannot be changed (409)" in update
+    assert "unknown id is a 404" in update and "400 on name" in update
+    assert "RaiseTicketPriorityId" in flat(contacts_module.list_contact_tags.__doc__)
+    assert "Rows hold Id, Name and Description." not in flat(contacts_module.list_contact_tags.__doc__)
+
+
+async def test_create_contact_tag_posts_the_body_reads_the_list_back_and_returns_the_row(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(1, "Old", None, None), tag_row()]))
+    result = await call_tool(
+        server, "create_contact_tag", {"name": "Board", "description": "Board members", "raise_ticket_priority_id": 2}
+    )
+    assert result == tag_row()
+    assert [r.method for r in mock_gorelo.requests] == ["POST", "GET"]
+    assert mock_gorelo.requests[0].json == {"Name": "Board", "Description": "Board members", "RaiseTicketPriorityId": 2}
+    assert mock_gorelo.requests[1].query == {}
+
+
+async def test_create_contact_tag_sends_only_the_name_when_that_is_all_it_is_given(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(description=None, priority=None)]))
+    result = await call_tool(server, "create_contact_tag", {"name": "Board"})
+    assert result["Id"] == 9 and result["RaiseTicketPriorityId"] is None
+    assert mock_gorelo.requests[0].json == {"Name": "Board"}
+
+
+@pytest.mark.parametrize("priority", [1, 2, 3, 4])
+async def test_create_contact_tag_takes_the_four_priorities(server, mock_gorelo, priority):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(priority=priority)]))
+    await call_tool(server, "create_contact_tag", {"name": "Board", "description": "Board members", "raise_ticket_priority_id": priority})
+    assert mock_gorelo.requests[0].json["RaiseTicketPriorityId"] == priority
+
+
+@pytest.mark.parametrize("bad", [0, 5, -1, 99])
+async def test_create_contact_tag_refuses_a_priority_outside_1_to_4_before_any_request(server, mock_gorelo, bad):
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board", "raise_ticket_priority_id": bad})
+    assert "raise_ticket_priority_id" in text and "1 Urgent, 2 High, 3 Normal, 4 Low" in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize("bad", [True, "2", 2.5])
+async def test_create_contact_tag_refuses_a_priority_that_is_not_a_whole_number(server, mock_gorelo, bad):
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board", "raise_ticket_priority_id": bad})
+    assert "raise_ticket_priority_id" in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize(
+    "args, param, found",
+    [
+        ({"name": ""}, "name", "empty"),
+        ({"name": "   "}, "name", "empty"),
+        ({"name": "x" * 251}, "name", "at most 250 characters, got 251"),
+        ({"name": "x", "description": "y" * 251}, "description", "at most 250 characters, got 251"),
+        ({"name": "x", "description": " "}, "description", "empty"),
+    ],
+)
+async def test_create_contact_tag_checks_the_texts_before_any_request(server, mock_gorelo, args, param, found):
+    text = await call_tool_error(server, "create_contact_tag", args)
+    assert param in text and found in text
+    assert mock_gorelo.requests == []
+
+
+async def test_create_contact_tag_accepts_the_longest_texts(server, mock_gorelo):
+    name, description = "n" * 250, "d" * 250
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(name=name, description=description, priority=None)]))
+    result = await call_tool(server, "create_contact_tag", {"name": name, "description": description})
+    assert result["Name"] == name and mock_gorelo.requests[0].json == {"Name": name, "Description": description}
+
+
+async def test_create_contact_tag_a_409_names_the_existing_tag(server, mock_gorelo):
+    mock_gorelo.on(
+        "POST", TAGS,
+        {
+            **error_envelope(409, [("ResourceAlreadyExists", "A contact tag named 'Board' already exists.", "Name")]),
+            "DataContext": {"TraceId": TEST_TRACE_ID, "ExistingId": 4},
+        },
+    )
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(1, "VIP"), tag_row(4, "board")]))
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board"})
+    assert text == (
+        "Gorelo rejected create_contact_tag (HTTP 409, code ResourceAlreadyExists): name: A contact tag named 'Board' "
+        "already exists. The contact tag with this name already exists: Id 4 (board); use that id in tag_ids, or choose "
+        f"another name. [trace {TEST_TRACE_ID}]"
+    )
+    assert [r.method for r in mock_gorelo.requests] == ["POST", "GET"]
+
+
+async def test_create_contact_tag_a_409_whose_list_read_fails_still_points_at_the_list(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, error_envelope(409, [("ResourceAlreadyExists", "Already exists.", "Name")]))
+    mock_gorelo.on("GET", TAGS, error_envelope(500, [("070500", "Boom.")]))
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board"})
+    assert "Already exists. A tag with this name exists already; find its Id with list_contact_tags." in text
+
+
+async def test_create_contact_tag_a_400_on_name_names_the_parameter(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, error_envelope(400, [("070101", "Name is too long.", "Name")]))
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board"})
+    assert text == trace("Gorelo rejected create_contact_tag (HTTP 400, code 070101): name: Name is too long.")
+
+
+async def test_create_contact_tag_returns_id_and_warning_when_the_read_back_fails(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, error_envelope(500, [("070500", "Boom.")]))
+    result = await call_tool(server, "create_contact_tag", {"name": "Board"})
+    assert set(result) == {"Id", "warning"} and result["Id"] == 9
+    assert "Do not repeat the write" in result["warning"] and "HTTP 500" in result["warning"]
+
+
+async def test_create_contact_tag_returns_id_and_warning_when_the_list_does_not_show_the_tag(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(1, "VIP")]))
+    result = await call_tool(server, "create_contact_tag", {"name": "Board"})
+    assert set(result) == {"Id", "warning"} and "does not show tag 9" in result["warning"]
+
+
+@pytest.mark.parametrize(
+    "shown, found",
+    [
+        (tag_row(name="Other", description=None, priority=None), "Name is not what was sent"),
+        (tag_row(description="Changed", priority=None), "Description is not what was sent"),
+        (tag_row(description=None, priority=3), "RaiseTicketPriorityId is 3, expected None"),
+    ],
+)
+async def test_create_contact_tag_a_row_that_differs_from_what_was_sent_is_a_write_unconfirmed_error(server, mock_gorelo, shown, found):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([shown]))
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board"})
+    assert found in text and "verify it with a read before repeating it" in text and "tag 9 was created" in text
+
+
+@pytest.mark.parametrize("answer", [envelope(None), envelope({}), envelope({"Id": 0}), envelope({"Id": True})])
+async def test_create_contact_tag_without_a_usable_id_is_an_unconfirmed_write(server, mock_gorelo, answer):
+    mock_gorelo.on("POST", TAGS, answer)
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board"})
+    assert "create_contact_tag" in text and "verify it with a read before repeating it" in text
+    assert [r.method for r in mock_gorelo.requests] == ["POST"]
+
+
+def tag_update_routes(mock, before, after, answer=None):
+    mock.on("GET", TAGS, in_order(envelope(before), envelope(after)))
+    mock.on("PATCH", TAG_9, envelope({"Id": 9}) if answer is None else answer)
+
+
+async def test_update_contact_tag_sends_only_what_changes_and_returns_the_reread_row(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row(name="Directors")])
+    result = await call_tool(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert result == tag_row(name="Directors")
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH", "GET"]
+    assert mock_gorelo.requests[1].json == {"Name": "Directors"} and mock_gorelo.requests[1].path == TAG_9
+
+
+async def test_update_contact_tag_sends_all_three_fields_when_given(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row(name="Directors", description="New", priority=1)])
+    await call_tool(
+        server, "update_contact_tag",
+        {"tag_id": 9, "name": "Directors", "description": "New", "raise_ticket_priority_id": 1},
+    )
+    assert patched(mock_gorelo)[0].json == {"Name": "Directors", "Description": "New", "RaiseTicketPriorityId": 1}
+
+
+async def test_update_contact_tag_clear_fields_send_explicit_nulls(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row(description=None, priority=None)])
+    result = await call_tool(
+        server, "update_contact_tag", {"tag_id": 9, "clear_fields": ["description", "raise_ticket_priority_id"]}
+    )
+    assert patched(mock_gorelo)[0].json == {"Description": None, "RaiseTicketPriorityId": None}
+    assert result["Description"] is None and result["RaiseTicketPriorityId"] is None
+
+
+async def test_update_contact_tag_a_cleared_field_that_is_still_set_is_a_write_unconfirmed_error(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row()])
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "clear_fields": ["raise_ticket_priority_id"]})
+    assert "RaiseTicketPriorityId is 2, expected None" in text and "verify it with a read before repeating it" in text
+    assert "before the write the tag was Name 'Board'" in text
+
+
+async def test_update_contact_tag_a_changed_field_that_was_not_sent_is_a_mismatch(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row(name="Directors", description="Surprise")])
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert "Description is not what was sent" in text
+
+
+async def test_update_contact_tag_a_name_that_did_not_change_is_a_mismatch(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row()])
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert "Name is not what was sent" in text
+
+
+async def test_update_contact_tag_an_answer_with_another_id_is_refused(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row()], answer=envelope({"Id": 10}))
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert "answered with Id 10" in text and "verify it with a read before repeating it" in text
+
+
+async def test_update_contact_tag_returns_id_and_warning_when_the_read_back_fails(server, mock_gorelo):
+    mock_gorelo.on("GET", TAGS, in_order(envelope([tag_row()]), error_envelope(500, [("070500", "Boom.")])))
+    mock_gorelo.on("PATCH", TAG_9, envelope({"Id": 9}))
+    result = await call_tool(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert set(result) == {"Id", "warning"} and "HTTP 500" in result["warning"]
+
+
+async def test_update_contact_tag_for_a_tag_the_list_does_not_show_still_lets_gorelo_decide(server, mock_gorelo):
+    mock_gorelo.on("GET", TAGS, in_order(envelope([]), envelope([tag_row(name="Directors")])))
+    mock_gorelo.on("PATCH", TAG_9, envelope({"Id": 9}))
+    result = await call_tool(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert result["Name"] == "Directors"
+
+
+@pytest.mark.parametrize(
+    "args, found",
+    [
+        ({"tag_id": 9}, "nothing to update"),
+        ({"tag_id": 9, "name": "Same", "clear_fields": ["name"]}, "clear_fields"),
+        ({"tag_id": 9, "clear_fields": ["name"]}, "Input should be 'description' or 'raise_ticket_priority_id'"),
+        ({"tag_id": 9, "clear_fields": []}, "must not be an empty list"),
+        ({"tag_id": 9, "clear_fields": ["bogus"]}, "clear_fields"),
+        ({"tag_id": 9, "description": "x", "clear_fields": ["description"]}, "cannot be given a value and listed in clear_fields"),
+        ({"tag_id": 9, "raise_ticket_priority_id": 2, "clear_fields": ["raise_ticket_priority_id"]}, "cannot be given a value"),
+        ({"tag_id": 9, "name": ""}, "name: must not be empty"),
+        ({"tag_id": 9, "name": "x" * 251}, "name: at most 250 characters, got 251"),
+        ({"tag_id": 9, "description": "y" * 251}, "description: at most 250 characters"),
+        ({"tag_id": 9, "raise_ticket_priority_id": 0}, "raise_ticket_priority_id"),
+        ({"tag_id": 9, "raise_ticket_priority_id": 5}, "raise_ticket_priority_id"),
+        ({"tag_id": 0, "name": "x"}, "tag_id"),
+        ({"tag_id": -3, "name": "x"}, "tag_id"),
+        ({"tag_id": True, "name": "x"}, "tag_id"),
+        ({"tag_id": "9", "name": "x"}, "tag_id"),
+    ],
+)
+async def test_update_contact_tag_refuses_bad_input_before_any_request(server, mock_gorelo, args, found):
+    text = await call_tool_error(server, "update_contact_tag", args)
+    assert found in text
+    assert mock_gorelo.requests == []
+
+
+@pytest.mark.parametrize(
+    "status, code, prop, text_in",
+    [
+        (409, "ResourceUpdateBlocked", None, "HTTP 409, code ResourceUpdateBlocked"),
+        (404, "070404", None, "HTTP 404"),
+        (400, "070101", "Name", "name: Name is used by another tag."),
+    ],
+)
+async def test_update_contact_tag_maps_the_refusals_of_gorelo(server, mock_gorelo, status, code, prop, text_in):
+    mock_gorelo.on("GET", TAGS, envelope([tag_row()]))
+    mock_gorelo.on("PATCH", TAG_9, error_envelope(status, [(code, "Name is used by another tag.", prop)]))
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert text_in in text and "update_contact_tag" in text
+    assert [r.method for r in mock_gorelo.requests] == ["GET", "PATCH"]
+
+
+async def test_update_contact_tag_a_400_on_the_path_id_names_tag_id(server, mock_gorelo):
+    mock_gorelo.on("GET", TAGS, envelope([]))
+    mock_gorelo.on("PATCH", TAG_9, error_envelope(400, [("070101", "The id is not valid.", "tagId")]))
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "name": "x"})
+    assert "tag_id: The id is not valid." in text
+
+
+def test_the_tag_tools_are_registered_with_the_right_kind_and_hints():
+    create = next(s for s in REGISTRY.specs if s.name == "create_contact_tag")
+    update = next(s for s in REGISTRY.specs if s.name == "update_contact_tag")
+    assert create.kind == "write" and update.kind == "write"
+    assert not create.destructive_hint and update.destructive_hint is True
+    assert update.field_map["tag_id"] == "tagId"
+
+
+async def test_create_contact_tag_accepts_an_empty_description_and_a_padded_name_in_the_read_back(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(name="  Board ", description="", priority=None)]))
+    result = await call_tool(server, "create_contact_tag", {"name": "Board"})
+    assert result["Id"] == 9 and result["Name"] == "  Board "
+
+
+async def test_create_contact_tag_a_boolean_priority_in_the_read_back_is_not_the_number_sent(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, envelope({"Id": 9}))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(description=None, priority=True)]))
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board", "raise_ticket_priority_id": 1})
+    assert "RaiseTicketPriorityId is True, expected 1" in text and "verify it with a read before repeating it" in text
+
+
+async def test_update_contact_tag_a_boolean_priority_in_the_read_back_is_a_mismatch(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row(priority=True)])
+    text = await call_tool_error(server, "update_contact_tag", {"tag_id": 9, "raise_ticket_priority_id": 1})
+    assert "RaiseTicketPriorityId is True, expected 1" in text
+
+
+async def test_update_contact_tag_returns_id_and_warning_when_the_read_back_does_not_show_the_tag(server, mock_gorelo):
+    tag_update_routes(mock_gorelo, [tag_row()], [tag_row(1, "VIP")])
+    result = await call_tool(server, "update_contact_tag", {"tag_id": 9, "name": "Directors"})
+    assert set(result) == {"Id", "warning"} and result["Id"] == 9 and "does not show tag 9" in result["warning"]
+
+
+async def test_create_contact_tag_a_409_with_several_case_variants_names_all_their_ids(server, mock_gorelo):
+    mock_gorelo.on("POST", TAGS, error_envelope(409, [("ResourceAlreadyExists", "Already exists.", "Name")]))
+    mock_gorelo.on("GET", TAGS, envelope([tag_row(4, "board"), tag_row(5, "BOARD"), tag_row(1, "VIP")]))
+    text = await call_tool_error(server, "create_contact_tag", {"name": "Board"})
+    assert "Several contact tags match this name ignoring case: Id 4 (board), Id 5 (BOARD)" in text
+    assert "No listed contact tag" not in text

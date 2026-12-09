@@ -22,8 +22,9 @@ applies, so that each one is small, has no framework state and is tested on its 
   nesting deeper than `MAX_METADATA_DEPTH`) is answered with a clean 400 and never reaches the handler. Only a CORS
   preflight, which the framework's CORS layer answers by itself, is left uncounted (`is_cors_preflight`).
 * Form guard (`FormGuard`): the token and revocation handlers read their parameters with the framework's form parser, which
-  answers a multipart body it cannot read (a declared boundary and anything else) with an exception that nothing turns into
-  an answer, so a multipart body is parsed first and one that does not parse is a clean 400 before the handler runs.
+  answers a form body it cannot read or that is over its limits (multipart or urlencoded; Starlette 1.10 gives its own plain
+  text 400) with a page that is not the OAuth error, so such a body is parsed first, with the same parser, and one that does
+  not parse is the gate's own clean 400 before the handler runs.
 * Revocation mark (`RevocationMark`, `revoking`): while /revoke is served the provider knows it, because the framework's
   revocation handler calls the token loaders with whatever token the caller sent, and a loader must not take that for a
   refresh, an expired session or a replay.
@@ -95,8 +96,9 @@ MAX_REDIRECT_CHARS = 2048
 LOG_VALUE_LIMIT = 80
 MIN_PASSWORD_CHARS = 16
 
-# What the gate was checked against: the series of each framework package (3.2 means 3.2 and 3.2.x).
-SUPPORTED_VERSIONS = (("fastmcp", "3.2"), ("mcp", "1.27"))
+# What the gate was checked against: the series of each framework package (3.4 means 3.4 and 3.4.x).
+# fastmcp 3.4 is a metadata wrapper over fastmcp-slim, which holds the code the gate is built on: both are checked.
+SUPPORTED_VERSIONS = (("fastmcp", "3.4"), ("fastmcp-slim", "3.4"), ("mcp", "1.30"))
 
 
 class GateError(RuntimeError):
@@ -111,51 +113,107 @@ class VersionGuardError(GateError):
 # Two settings of the framework that FastMCP does not expose in a way that fits this server
 # --------------------------------------------------------------------------
 
-# A stateful MCP session that has had no request for this long is dropped. mcp's StreamableHTTPSessionManager keeps every
-# session for the life of the process otherwise (CVE-2026-59951, fixed in mcp 1.30.0; the gate is checked against 1.27.x
-# only). A client that comes back with a dropped session id gets HTTP 404 "Session not found" and starts a new session, as
-# it already does after every restart of the service. Six hours is long enough for a conversation left open over a break and
-# short enough that memory cannot grow for weeks.
+# A stateful MCP session that has had no request for this long is dropped. mcp's StreamableHTTPSessionManager keeps a
+# session for the life of the process unless it is told to drop it (CVE-2026-59951; mcp 1.30 fixes it by default with a
+# 30 minute timeout, and this server keeps its own, longer limit on purpose). A client that comes back with a dropped
+# session id gets HTTP 404 "Session not found" and starts a new session, as it already does after every restart of the
+# service. Six hours is long enough for a conversation left open over a break and short enough that memory cannot grow for
+# weeks.
 SESSION_IDLE_TIMEOUT_SECONDS = 6 * 60 * 60
 
+# The largest body /mcp accepts. mcp 1.30 refuses a request body over 4 MiB with HTTP 413 unless the session manager is
+# given another limit, and FastMCP does not pass one. upload_attachment (tools/attachments.py) takes a file of up to 10 MB
+# decoded, which is about 14.0 MB (13.3 MiB) as base64 in the JSON-RPC body, so the default would refuse every upload over about 3 MB.
+# 16 MiB holds the largest allowed attachment with margin; tests/test_main.py ties it to tools.attachments.MAX_UPLOAD_BYTES.
+# It is a different, much larger limit than MAX_BODY_BYTES (16 KiB), which guards the login endpoints and never /mcp.
+MCP_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 
-def limit_idle_sessions(seconds: float) -> None:
-    """Make FastMCP's HTTP app give its session manager `session_idle_timeout=seconds`. FastMCP 3.2.x builds the manager
-    inside its lifespan with a fixed argument list and no way to pass a timeout, so the class it looks up is replaced by a
-    subclass that adds the argument. Stateful mode stays as it is (stateless_http is not used); a manager built in stateless
-    mode is left alone, because mcp refuses a timeout there. Calling it again sets a new limit. Raises GateError when the
-    installed mcp has no such argument. It does not check that FastMCP still builds its manager from that name: the
-    framework versions are pinned by check_framework_versions, and the end-to-end test in tests/test_main.py (a session with
-    no request is freed and gets 404) is the guard against a FastMCP that stops using it."""
-    import inspect
+
+def limit_idle_sessions(seconds: float, max_body_bytes: int = MCP_MAX_REQUEST_BODY_BYTES) -> None:
+    """Make FastMCP's HTTP app give its session manager an idle timeout of `seconds` (stateful sessions only) and a
+    request body limit of `max_body_bytes`. FastMCP 3.4 builds `FastMCPStreamableHTTPSessionManager` (its own subclass of mcp's
+    StreamableHTTPSessionManager) inside its lifespan, looking the class up by name in fastmcp.server.http, with a fixed
+    argument list that takes neither setting, so the name is replaced by a subclass that applies them after the base class
+    has been built: it sets `session_idle_timeout` (mcp reads it when it creates a session; a manager built in stateless
+    mode keeps mcp's own, unused default, because it tracks no session) and sets `max_body_size` on `asgi_app`, the RequestBodyLimitMiddleware instance that mcp 1.30 puts
+    around the handler with a 4 MiB limit, to `max_body_bytes` (the instance is kept, not rebuilt). Stateful mode stays as it is (stateless_http is not used).
+    Calling it again sets new limits and does not stack classes.
+
+    Fails closed with GateError, at the start (a probe manager is built then) and again whenever a manager is built, when the
+    installed FastMCP no longer has that class, or mcp's manager has no `session_idle_timeout`, `max_request_body_size`,
+    `_handle_request`, or `asgi_app` is not a RequestBodyLimitMiddleware wrapping `_handle_request` directly (an extra layer of a later mcp would otherwise be dropped silently): sessions would pile up or uploads would be refused. It
+    does not check that FastMCP still builds its manager from that name; the end-to-end tests in tests/test_main.py (a
+    session with no request is freed and gets 404; a body over the limit gets 413 and one under it reaches the handler) are
+    the guard against a FastMCP that stops using it."""
+    import math
 
     import fastmcp.server.http as fastmcp_http
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from mcp.server.transport_security import RequestBodyLimitMiddleware
 
-    base = getattr(fastmcp_http, "StreamableHTTPSessionManager", None)
-    if base is not None and getattr(base, "_gorelo_idle_limited", False):
-        base = base.__mro__[1]  # a second call replaces the first limit, it does not stack on it
-    if base is None or "session_idle_timeout" not in inspect.signature(base.__init__).parameters:
-        raise GateError("the installed mcp cannot free idle sessions (no session_idle_timeout), so they would pile up")
+    if not (math.isfinite(seconds) and seconds > 0):
+        raise GateError("the idle timeout of MCP sessions must be a positive, finite number of seconds")
+    if not (isinstance(max_body_bytes, int) and max_body_bytes > 0):
+        raise GateError("the request body limit of /mcp must be a positive number of bytes")
 
-    class IdleLimitedSessionManager(base):  # type: ignore[valid-type, misc]
-        _gorelo_idle_limited = True
+    base = getattr(fastmcp_http, "FastMCPStreamableHTTPSessionManager", None)
+    if base is not None and getattr(base, "_gorelo_limited", False):
+        base = base.__mro__[1]  # a second call replaces the first limits, it does not stack on them
+    if not (isinstance(base, type) and issubclass(base, StreamableHTTPSessionManager)):
+        raise GateError(
+            "the installed fastmcp has no FastMCPStreamableHTTPSessionManager built on mcp's session manager, so the "
+            "idle session limit and the request body limit cannot be applied"
+        )
+
+    def check(manager: Any) -> None:
+        missing = [
+            name
+            for name in ("session_idle_timeout", "max_request_body_size", "_handle_request", "stateless")
+            if not hasattr(manager, name)
+        ]
+        if missing:
+            raise GateError(
+                f"the installed mcp session manager has no {', '.join(missing)}: idle sessions would pile up "
+                "(or uploads would be refused), so the server does not start"
+            )
+        wrapper = getattr(manager, "asgi_app", None)
+        if not isinstance(wrapper, RequestBodyLimitMiddleware) or not hasattr(wrapper, "max_body_size"):
+            raise GateError("the installed mcp session manager no longer wraps its handler in RequestBodyLimitMiddleware")
+        if getattr(wrapper, "app", None) != manager._handle_request:
+            raise GateError(
+                "the installed mcp session manager puts something else between RequestBodyLimitMiddleware and its handler; "
+                "refusing to start rather than drop a layer it added"
+            )
+
+    class LimitedSessionManager(base):  # type: ignore[valid-type, misc]
+        _gorelo_limited = True
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
-            if not kwargs.get("stateless"):
-                kwargs.setdefault("session_idle_timeout", seconds)
             super().__init__(*args, **kwargs)
+            check(self)
+            if not self.stateless:
+                self.session_idle_timeout = seconds
+            self.max_request_body_size = max_body_bytes
+            self.asgi_app.max_body_size = max_body_bytes  # mcp's own middleware instance, with whatever it wraps left as it is
 
-    fastmcp_http.StreamableHTTPSessionManager = IdleLimitedSessionManager
+    try:
+        check(LimitedSessionManager(app=None))  # a probe: the start refuses now instead of at the first request
+    except GateError:
+        raise
+    except Exception as exc:
+        raise GateError(f"the installed mcp session manager cannot be built for the gate's check: {type(exc).__name__}") from None
+    fastmcp_http.FastMCPStreamableHTTPSessionManager = LimitedSessionManager
 
 
 def harden_framework() -> None:
     """Called once by main() before anything is built: turn off FastMCP's update check (the banner asks pypi.org on every
     start; this server has no business there. The documented setting, FASTMCP_CHECK_FOR_UPDATES, set here so it holds
-    whatever the environment of the unit says) and free idle MCP sessions (see limit_idle_sessions)."""
+    whatever the environment of the unit says), free idle MCP sessions and set the request body limit of /mcp (see
+    limit_idle_sessions)."""
     import fastmcp
 
     fastmcp.settings.check_for_updates = "off"
-    limit_idle_sessions(SESSION_IDLE_TIMEOUT_SECONDS)
+    limit_idle_sessions(SESSION_IDLE_TIMEOUT_SECONDS, MCP_MAX_REQUEST_BODY_BYTES)
 
 
 # --------------------------------------------------------------------------
@@ -173,7 +231,7 @@ def installed_version(name: str) -> str | None:
 
 
 def check_framework_versions() -> None:
-    """Raise VersionGuardError unless fastmcp is 3.2.x and mcp is 1.27.x. The gate swaps one route of the framework's
+    """Raise VersionGuardError unless fastmcp and fastmcp-slim (the wrapper and the code it installs) are 3.4.x and mcp is 1.30.x. The gate swaps one route of the framework's
     OAuth server for its own and wraps three others, so a release of either package that changes how those routes are
     built could leave the password page out of the path without any error. Refusing to start is the safe answer."""
     problems = []
@@ -1048,11 +1106,31 @@ except ModuleNotFoundError:  # pragma: no cover
         _parse_options_header = None  # type: ignore[assignment]
 
 
+def _is_urlencoded_form(scope: Scope) -> bool:
+    """True for every body that Starlette's `Request.form()` would hand to its urlencoded parser: the same function on the
+    same header as _is_multipart_form, and the same fail-closed answer (a header it cannot read counts as a form, so the body
+    is parsed here)."""
+    headers = Headers(raw=list(scope.get("headers") or []))
+    value = headers.get("content-type")
+    if value is None:
+        return False
+    if _parse_options_header is None:
+        return True
+    try:
+        content_type, _ = _parse_options_header(value)
+    except Exception:
+        return True
+    return content_type == b"application/x-www-form-urlencoded"
+
+
 def _is_multipart_form(scope: Scope) -> bool:
     """True for every body that Starlette's `Request.form()` would hand to its multipart parser. It asks the same function
-    about the same header (a plain split at ';' disagreed with it: 'multipart/form-data=; boundary=x' is a multipart body
-    to Starlette), and fails closed: a header that function cannot read, or no such function, counts as multipart, so
-    the body is parsed here and a body that does not parse is a 400."""
+    about the same header (python-multipart's parse_options_header; a plain split at ';' can disagree with it, and the
+    function's reading has changed between releases: before python-multipart 0.0.33 'multipart/form-data=; boundary=x' was a
+    multipart body to Starlette, since 0.0.33 it is not), and fails closed: a header that function cannot read, or no such
+    function, counts as multipart, so the body is parsed here and a body that does not parse is a 400. Starlette 1.10 answers
+    a multipart body it cannot parse with its own HTTP 400 too (MultiPartException "Invalid multipart data."); the guard stays
+    in front of it for the OAuth error body and the `body outcome=bad_form` log line."""
     headers = Headers(raw=list(scope.get("headers") or []))
     value = headers.get("content-type")
     if value is None:
@@ -1069,15 +1147,17 @@ def _is_multipart_form(scope: Scope) -> bool:
 class FormGuard:
     """ASGI wrapper for the token and revocation endpoints, whose handlers read their parameters with `request.form()`.
 
-    The framework's form parser lets a multipart body that it cannot read come out as an exception that nothing turns into
-    an answer (python-multipart's MultipartParseError, for a declared boundary that the body does not follow: a 500 and a
-    traceback in the journal for what any scanner can send; the consent endpoint, which parses its own form, has always
-    answered it). A multipart body is therefore parsed here first, with the same parser, and one that does not parse gets
-    HTTP 400 and never reaches the handler; one that does is handed on unchanged. Any exception of that parse is the
-    body's, since the parse is a function of the body alone, and the wrapper stands outside the handler, so a fault of the
-    handler's own still comes out as one. A body that is not multipart by Starlette's own reading of the content type (see _is_multipart_form; an urlencoded
-    form is always readable) passes through without being read here. The body was held to its limit by BodyLimit, which stands in front of this wrapper;
-    this one holds it to the same limit itself. `path` is for the log line."""
+    Starlette's form parser refuses a body it cannot read or that is over its own limits (1000 fields, 1 MB per part or field;
+    python-multipart's parse errors become a MultiPartException "Invalid multipart data."), and with Starlette 1.10 that is an
+    HTTP 400 of its own, a plain text page, from the framework instead of the OAuth error body this server gives every other
+    refusal. (Before Starlette 1.10 a multipart body it could not read came out as an exception that nothing turned into an
+    answer: a 500 and a traceback.) A body that Starlette would read as a form, multipart or urlencoded, is therefore parsed here
+    first, with the same parser and the same limits, and one that does not parse gets the OAuth JSON error (HTTP 400, the
+    `body outcome=bad_form` line) and never reaches the handler; one that does is handed on unchanged. Any exception of that
+    parse is the body's, since the parse is a function of the body alone, and the wrapper stands outside the handler, so a
+    fault of the handler's own still comes out as one. A body that is no form by Starlette's own reading of the content type
+    (see _is_multipart_form and _is_urlencoded_form) passes through without being read here. The body was held to its limit by
+    BodyLimit, which stands in front of this wrapper; this one holds it to the same limit itself. `path` is for the log line."""
 
     def __init__(self, app: ASGIApp, *, path: str, max_bytes: int = MAX_BODY_BYTES) -> None:
         self.app = app
@@ -1085,7 +1165,7 @@ class FormGuard:
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not _is_multipart_form(scope):
+        if scope["type"] != "http" or not (_is_multipart_form(scope) or _is_urlencoded_form(scope)):
             await self.app(scope, receive, send)
             return
         try:
@@ -1098,7 +1178,7 @@ class FormGuard:
             return
         try:
             form = await Request(scope, _replaying(whole, receive)).form()
-        except Exception:  # the parser's own error, or the 400 that Starlette makes of its MultiPartException
+        except Exception:  # the parser's own error, or the 400 that Starlette makes of its MultiPartException (a limit, a bad body)
             logger.warning("body outcome=bad_form path=%s ip=%s", self.path, safe(client_host(scope)))
             await json_refusal(400)(scope, receive, send)
             return

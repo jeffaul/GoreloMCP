@@ -86,7 +86,7 @@ def _walk_keys(node, path=""):
 # --------------------------------------------------------------------------
 
 
-def test_op_count_is_170(index, ops):
+def test_op_count_is_172(index, ops):
     # 96 operations in contract e15cb5a18ec2 (2026-10-02); the 2026-10-08 spec (contract 56005ff28330) added POST /v1/payments and
     # DELETE /v1/payments/{paymentId}; the 2026-10-12 spec (contract bce2fad59937) added GET /v1/api-keys, DELETE /v1/api-keys/{apiKeyId},
     # POST /v1/assets/custom, PATCH /v1/assets/custom/{customAssetId} and GET /v1/assets/custom/hardware-types; the 2026-10-14 spec
@@ -99,16 +99,19 @@ def test_op_count_is_170(index, ops):
     # locations and domains, contracts, contact tags, invoice updates and lines, payments reads, product charges, structured
     # documents, roles, users, groups, project templates, ticket priorities and sources, comment edits and more
     # the 2026-11-05 spec (contract b0850edb962d) added one (170 in all): GET /v1/tickets/sla/policies
-    assert index["op_count"] == 170
-    assert len(ops) == 170
-    assert index["contract_sha256"].startswith("b0850edb962d")
+    assert index["op_count"] == 172
+    assert len(ops) == 172
+    # the 2026-12-08 spec (contract 533e6ec8e09e) added two (172 in all): POST /v1/contacts/tags and PATCH /v1/contacts/tags/{tagId}
+    # the 2026-12-04 spec (contract 46a5742d3069) added no operation: PATCH /v1/contacts/{contactId} became a partial update
+    assert index["contract_sha256"].startswith("533e6ec8e09e")
     # 252 schemas on 2026-10-01, 268 on 2026-10-02, 274 on 2026-10-08, 286 on 2026-10-12; the 2026-10-14 spec added two:
     # CustomPropertyUpdate and CustomPropertyValue; the 2026-10-17 spec added twenty two (310 in all: the document, deletion
     # and related item schemas)
     # the 2026-10-22 spec added 35 and renamed away 12 (333 in all: agent asset, script and uptime schemas)
     # the 2026-10-29 spec added 98 (431 in all: the new operations' bodies and rows)
     # the 2026-11-05 spec added four (435 in all: SlaPolicyListItemModel, its list envelope, SlaPolicyTargetModel and SlaStatusModel)
-    assert len(index["schemas"]) == 435
+    # the 2026-12-08 spec added four (439 in all: ContactTagResult, its envelope and the two contact tag commands)
+    assert len(index["schemas"]) == 439
 
 
 def test_index_has_no_description_or_summary_keys(index):
@@ -158,11 +161,12 @@ def test_page_size_is_rejected_not_clamped(ops, key):
     assert ops[key]["page_size_rule"] == "reject"
 
 
-def test_exactly_30_ops_are_paged_and_paged_means_cursor(ops):
+def test_exactly_32_ops_are_paged_and_paged_means_cursor(ops):
     # GET /v1/alerts is the 19th (2026-10-02), GET /v1/api-keys the 20th (2026-10-12); the 2026-10-17 spec added GET /v1/deletions,
     # GET /v1/documents and GET /v1/documents/{documentId}/versions (a document's related items are not paged)
     # the 2026-10-22 spec added GET /v1/scripts (24th); the 2026-10-29 spec added six more (30 in all)
-    assert sum(1 for op in ops.values() if op["paged"]) == 30
+    # the 2026-12-08 spec made the per-agent app and patch lists paged (32 in all)
+    assert sum(1 for op in ops.values() if op["paged"]) == 32
     assert ops["GET /v1/api-keys"]["paged"] is True
     assert ops["GET /v1/documents/{documentId}/related-items"]["paged"] is False
     for key, op in ops.items():
@@ -178,9 +182,10 @@ def test_page_size_rule_is_null_exactly_without_page_size(ops):
     # 2026-11-05 measurement: no page size 140 (the SLA policy list is unpaged); the others as on 2026-10-29: reject 26, unknown 4 (the description of PageSize does not say what an out-of-range
     # value does: GET /v1/alerts, the two project comment lists and GET /v1/scripts); every paged operation takes PageSize
     rules = [op["page_size_rule"] for op in ops.values()]
-    assert {rule: rules.count(rule) for rule in set(rules)} == {None: 140, "reject": 26, "unknown": 4}
+    assert {rule: rules.count(rule) for rule in set(rules)} == {None: 140, "reject": 26, "unknown": 6}  # 2026-12-08: the two per-agent lists became paged (unknown rule); 140 unpaged: 138 + 2 new tag writes
     assert sorted(key for key, op in ops.items() if op["page_size_rule"] == "unknown") == [
-        "GET /v1/alerts", "GET /v1/projects/{projectId}/comments", "GET /v1/projects/{projectId}/tasks/{taskId}/comments",
+        "GET /v1/alerts", "GET /v1/assets/agents/{agentAssetId}/apps", "GET /v1/assets/agents/{agentAssetId}/patches",
+        "GET /v1/projects/{projectId}/comments", "GET /v1/projects/{projectId}/tasks/{taskId}/comments",
         "GET /v1/scripts",
     ]
 
@@ -202,7 +207,7 @@ def test_update_contact_and_client_are_path_operations_whose_commands_carry_no_i
     contact = ops["PATCH /v1/contacts/{contactId}"]
     assert contact["path"] == "/v1/contacts/{contactId}" and contact["path_params"] == {"contactId": {"type": "integer", "format": "int64"}}
     assert contact["body"]["schema"] == "UpdateContactCommand" and "ContactId" not in contact["body"]["fields"]
-    assert sorted(contact["body"]["required"]) == ["ClientId", "FirstName", "LastName", "PrimaryEmail"]
+    assert contact["body"]["required"] == []  # a partial update since contract 46a5742d3069
     client = ops["PATCH /v1/clients/{clientId}"]
     assert client["path"] == "/v1/clients/{clientId}" and client["path_params"] == {"clientId": {"type": "integer", "format": "int64"}}
     assert client["body"]["schema"] == "UpdateClientCommand" and "Id" not in client["body"]["fields"]
@@ -334,7 +339,7 @@ def test_every_request_body_of_the_live_spec_is_an_object(ops):
     # "format" or "items"); if one appears, Gorelo added a new body shape: read the
     # build warnings and the spec_diff.py report before relying on body["fields"].
     bodies = {key: op["body"] for key, op in ops.items() if op["body"] is not None}
-    assert len(bodies) == 54
+    assert len(bodies) == 56  # 54 until the 2026-12-08 spec added the two contact tag bodies
     for key, body in bodies.items():
         assert not {"type", "format", "items"} & set(body), key
 
@@ -431,14 +436,14 @@ def test_live_spec_rejects_unknown_fields_on_every_object_schema(schemas):
     # added twenty two; 282 until the 2026-10-14 spec, which added CustomPropertyUpdate and CustomPropertyValue; 270 until the
     # 2026-10-12 spec, 264 before the payments schemas of 2026-10-08), plus the free-form DataContext property that 82 response schemas carry (77 until the 2026-10-17 spec). The other four schemas are enums.
     objects = {name: schema for name, schema in schemas.items() if schema["type"] == "object"}
-    assert len(objects) == 431  # 427 until the 2026-11-05 spec (four schemas added, no enum among them); 329 until the 2026-10-29 spec (98 schemas added, no enum among them); 306 until the 2026-10-22 spec (35 schemas added, 12 renamed away)
+    assert len(objects) == 435  # 431 until the 2026-12-08 spec (four schemas added, no enum among them); 427 until the 2026-11-05 spec (four schemas added, no enum among them); 329 until the 2026-10-29 spec (98 schemas added, no enum among them); 306 until the 2026-10-22 spec (35 schemas added, 12 renamed away)
     assert [name for name, schema in objects.items() if schema.get("additional_properties") is not False] == []
     assert {"CustomPropertyUpdate", "CustomPropertyValue"} <= set(objects)  # both new schemas reject unknown fields too
     data_contexts = [
         (name, field) for name, schema in schemas.items() for field, entry in schema["fields"].items()
         if entry.get("additional_properties") is False
     ]
-    assert len(data_contexts) == 116  # 115 until the 2026-11-05 spec (the SLA policy list envelope); 89 until the 2026-10-29 spec; 82 until the 2026-10-22 spec
+    assert len(data_contexts) == 115  # 116 until the 2026-12-08 spec (the two per-agent list envelopes got the typed PaginationDataContext, ContactTagResultBaseResponse added); 115 until the 2026-11-05 spec (the SLA policy list envelope); 89 until the 2026-10-29 spec; 82 until the 2026-10-22 spec
     assert {field for _, field in data_contexts} == {"DataContext"}
 
 
@@ -457,7 +462,9 @@ def test_index_records_every_default_constraint_and_additional_properties_of_the
 
     raw_counts = {key: count([raw], key) for key in ("default", "minLength", "pattern", "additionalProperties")}
     # until 2026-10-29: 44, 23, 3 and 418 (41, 23, 3 and 388 until 2026-10-22)
-    assert raw_counts == {"default": 59, "minLength": 24, "pattern": 7, "additionalProperties": 547}
+    # the 2026-12-08 spec added one default (ExcludeDefinitionUpdates false) and three additionalProperties (59 and 547 before)
+    # the 2026-12-04 spec dropped the three minLength of UpdateContactCommand (24 before)
+    assert raw_counts == {"default": 60, "minLength": 21, "pattern": 7, "additionalProperties": 550}
     schema_nodes = [index["schemas"]]
     param_nodes = [params for op in index["ops"].values() for params in (op["path_params"], op["query_params"])]
     assert count(param_nodes, "default") == raw_counts["default"]

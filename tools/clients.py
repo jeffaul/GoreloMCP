@@ -454,7 +454,9 @@ async def create_client(
     location_address1: Annotated[str | None, Field(description="Address line 1.")] = None,
     location_address2: Annotated[str | None, Field(description="Address line 2.")] = None,
     location_city: Annotated[str | None, Field(description="City.")] = None,
-    location_state: Annotated[str | None, Field(description="State or province.")] = None,
+    location_state: Annotated[
+        str | None, Field(description="State or province; for US or Canada use the 2-letter code (WA, ON).")
+    ] = None,
     location_country: Annotated[str | None, Field(description="Country.")] = None,
     location_postal_code: Annotated[str | None, Field(description="Postal or ZIP code.")] = None,
     location_time_zone: Annotated[str | None, Field(description="IANA time zone, e.g. America/New_York.")] = None,
@@ -1713,7 +1715,9 @@ async def create_client_location(
     address1: Annotated[str | None, Field(description="Address line 1.")] = None,
     address2: Annotated[str | None, Field(description="Address line 2.")] = None,
     city: Annotated[str | None, Field(description="City.")] = None,
-    state: Annotated[str | None, Field(description="State or province.")] = None,
+    state: Annotated[
+        str | None, Field(description="State or province; for US or Canada use the 2-letter code (WA, ON).")
+    ] = None,
     country: Annotated[str | None, Field(description="Country.")] = None,
     postal_code: Annotated[str | None, Field(description="Postal or ZIP code.")] = None,
     time_zone: Annotated[str | None, Field(description="IANA time zone, e.g. America/New_York.")] = None,
@@ -1787,7 +1791,10 @@ async def update_client_location(
     address1: Annotated[str | None, Field(description="New address line 1.")] = None,
     address2: Annotated[str | None, Field(description="New address line 2.")] = None,
     city: Annotated[str | None, Field(description="New city.")] = None,
-    state: Annotated[str | None, Field(description="New state or province.")] = None,
+    state: Annotated[
+        str | None,
+        Field(description="New state or province; for US or Canada the 2-letter code (WA, ON); a full name is stored as the code."),
+    ] = None,
     country: Annotated[str | None, Field(description="New country.")] = None,
     postal_code: Annotated[str | None, Field(description="New postal or ZIP code.")] = None,
     time_zone: Annotated[str | None, Field(description="New IANA time zone, e.g. America/New_York.")] = None,

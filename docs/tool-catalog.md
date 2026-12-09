@@ -11,7 +11,7 @@ uv run --frozen python scripts/gen_tool_catalog.py
 
 `tests/test_tool_catalog.py` fails when the committed file differs from a fresh generation.
 
-The registry holds 163 tools in 8 toolsets. A server started with the default settings (toolsets core, tickets, time, billing, uptime; GORELO_ENABLE_DESTRUCTIVE off, so no gated tool: no delete or void tool, no `remove_document_related_item`, no `create_approved_invoice`, no `approve_invoice`, no `create_contract`, no `update_contract` and no `share_document`) registers 100 of them.
+The registry holds 165 tools in 8 toolsets. A server started with the default settings (toolsets core, tickets, time, billing, uptime; GORELO_ENABLE_DESTRUCTIVE off, so no gated tool: no delete or void tool, no `remove_document_related_item`, no `create_approved_invoice`, no `approve_invoice`, no `create_contract`, no `update_contract` and no `share_document`) registers 102 of them.
 
 How to read it:
 
@@ -25,7 +25,7 @@ How to read it:
 
 | Toolset | Default | Tools | read | write | destructive |
 |---|---|---|---|---|---|
-| core | yes | 54 | 35 | 15 | 4 |
+| core | yes | 56 | 35 | 17 | 4 |
 | tickets | yes | 21 | 13 | 7 | 1 |
 | time | yes | 7 | 4 | 2 | 1 |
 | billing | yes | 26 | 12 | 7 | 7 |
@@ -33,7 +33,7 @@ How to read it:
 | projects | no | 25 | 12 | 11 | 2 |
 | forms | no | 3 | 2 | 1 | 0 |
 | documents | no | 21 | 10 | 9 | 2 |
-| Total | | 163 | 90 | 55 | 18 |
+| Total | | 165 | 90 | 57 | 18 |
 
 ## core
 
@@ -46,6 +46,7 @@ In the default set.
 | `create_client_domain` | write | `POST /v1/clients/{clientId}/domains`, `GET /v1/clients/{clientId}` | `client_id`, `name` | Add a web domain to a client; returns the new domain entry (read back from the client's Domains), or Gorelo's answer with a warning if the read-back fails. |
 | `create_client_location` | write | `POST /v1/clients/{clientId}/locations`, `GET /v1/clients/{clientId}/locations/{locationId}` | `client_id`, `name` | Add a location to a client; returns the new location record (read back with the single GET), or {Id, warning} if the read-back fails. |
 | `create_contact` | write | `POST /v1/contacts` | `client_id`, `first_name`, `last_name`, `primary_email` | Create a contact under a client; returns the created contact record. |
+| `create_contact_tag` | write | `POST /v1/contacts/tags`, `GET /v1/contacts/tags` | `name` | Create a contact tag; returns its row {Id, Name, Description, ...} (read back from the tag list), or {Id, warning} if the read-back fails: then do not repeat the create. |
 | `create_custom_asset` | write | `POST /v1/assets/custom`, `GET /v1/assets/custom/{customAssetId}` | `name`, `client_id`, `location_id`, `hardware_type_id` | Create a custom (non-agent) asset at a location of a client; returns the new row (read back by id), or {Id, warning} if the read-back fails: then do not repeat the create; check with get_custom_asset. |
 | `delete_asset_type` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `DELETE /v1/assets/types/{assetTypeId}` | `asset_type_id` | Delete one asset type by Id; returns Gorelo's {Id}. |
 | `delete_client_domain` | destructive (only when GORELO_ENABLE_DESTRUCTIVE=1 or lists it by name) | `DELETE /v1/clients/{clientId}/domains/{domainId}` | `client_id`, `domain_id` | Delete (deactivate) one web domain of a client; returns {Id}. |
@@ -56,7 +57,7 @@ In the default set.
 | `get_alert` | read | `GET /v1/alerts/{alertId}` | `alert_id` | Get one alert by UUID; returns the same fields as a list_alerts row. |
 | `get_client` | read | `GET /v1/clients/{clientId}` | `client_id` | Get one client by id; returns Gorelo's client record. |
 | `get_client_location` | read | `GET /v1/clients/{clientId}/locations/{locationId}` | `client_id`, `location_id` | Get one location of a client; returns Gorelo's location record. |
-| `get_contact` | read | `GET /v1/contacts/{contactId}` | `contact_id` | Get one contact by id; returns Gorelo's contact record (SecondaryEmail is never included). |
+| `get_contact` | read | `GET /v1/contacts/{contactId}` | `contact_id` | Get one contact by id; returns Gorelo's contact record. |
 | `get_custom_asset` | read | `GET /v1/assets/custom/{customAssetId}` | `custom_asset_id` | Get one custom (non-agent) asset by UUID; returns the same fields as a list_custom_assets row (Description, SerialNumber, LocalIPAddress and ContactId are null when the asset has none; Type replaces the deprecated HardwareType, HardwareTypeId and IpAddress). |
 | `get_org_group` | read | `GET /v1/organization/groups/{groupId}` | `group_id` | Get one technician group by id, in the same shape as a list_org_groups row. |
 | `get_org_user` | read | `GET /v1/organization/users/{userId}` | `user_id` | Get one user (technician) by id, a disabled one included: RoleId (its name: list_org_roles), GroupIds (names: list_org_groups), TimeZone and the dates. |
@@ -94,6 +95,7 @@ In the default set.
 | `update_client_domain` | write (overwrites data) | `PATCH /v1/clients/{clientId}/domains/{domainId}`, `GET /v1/clients/{clientId}` | `client_id`, `domain_id` | Change the name or expiry of one client web domain; returns the domain entry (read back from the client's Domains), or Gorelo's answer with a warning if the read-back fails. |
 | `update_client_location` | write (overwrites data) | `PATCH /v1/clients/{clientId}/locations/{locationId}`, `GET /v1/clients/{clientId}/locations/{locationId}` | `client_id`, `location_id` | Change fields of one client location; returns the updated location (read back with the single GET), or {Id, warning} if the read-back fails. |
 | `update_contact` | write (overwrites data) | `GET /v1/contacts/{contactId}`, `PATCH /v1/contacts/{contactId}` | `contact_id` | Update a contact; returns the updated contact record. |
+| `update_contact_tag` | write (overwrites data) | `PATCH /v1/contacts/tags/{tagId}`, `GET /v1/contacts/tags` | `tag_id` | Change a contact tag; returns its row (read back from the tag list), or {Id, warning} if the read-back fails. |
 | `update_custom_asset` | write (overwrites data) | `PATCH /v1/assets/custom/{customAssetId}`, `GET /v1/assets/custom/{customAssetId}` | `custom_asset_id` | Change fields of one custom asset, or move it to another client; returns the updated row (read back by id), or {Id, warning} if the read-back fails. |
 
 ## tickets

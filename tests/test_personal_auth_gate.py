@@ -310,7 +310,7 @@ def test_the_numbers_are_the_ones_the_release_was_designed_with():
     assert oauth_guard.BODY_LIMITED_PATHS == ("/authorize", "/token", "/register", "/revoke")
     assert oauth_guard.MAX_METADATA_DEPTH == 16
     assert oauth_guard.LOG_VALUE_LIMIT == 80 and oauth_guard.MIN_PASSWORD_CHARS == 16
-    assert oauth_guard.SUPPORTED_VERSIONS == (("fastmcp", "3.2"), ("mcp", "1.27"))
+    assert oauth_guard.SUPPORTED_VERSIONS == (("fastmcp", "3.4"), ("fastmcp-slim", "3.4"), ("mcp", "1.30"))
 
 
 async def test_a_new_provider_has_the_limiters_with_those_numbers(state_dir, make_provider):
@@ -2250,6 +2250,51 @@ async def test_other_methods_and_other_routes_are_left_alone(state_dir, make_pro
         assert (await http.get("/token")).status_code == 405
 
 
+async def test_the_openid_configuration_route_of_fastmcp_3_4_is_not_one_of_the_routes_the_gate_guards_or_counts(
+    state_dir, make_provider, serve
+):
+    # FastMCP 3.4's get_well_known_routes adds /.well-known/openid-configuration (the same authorization server metadata, a
+    # public GET with no body). It comes from that utility method, which the HTTP app of FastMCP 3.4.11 does not mount (it
+    # mounts get_routes()), so the server answers 404 there, as before. Either way it is none of the four guarded paths, so
+    # get_routes and its exactly-one-route check are unchanged. If a later FastMCP mounts it, it must serve the same JSON.
+    provider = make_provider(state_dir)
+    assert "/.well-known/openid-configuration" not in {getattr(route, "path", None) for route in provider.get_routes("/mcp")}
+    assert "/.well-known/openid-configuration" in {
+        getattr(route, "path", None) for route in provider.get_well_known_routes("/mcp")
+    }
+    async with serve(provider) as gate:
+        http = gate.at()
+        oauth = await http.get("/.well-known/oauth-authorization-server")
+        openid = await http.get("/.well-known/openid-configuration")
+        assert oauth.status_code == 200 and openid.status_code in (200, 404)
+        if openid.status_code == 200:
+            assert openid.json() == oauth.json()
+
+
+@pytest.mark.parametrize("path", oauth_guard.BODY_LIMITED_PATHS)
+async def test_our_16_kib_cap_is_the_outermost_body_limit_of_each_guarded_route_and_mcps_own_stands_inside_it(
+    state_dir, make_provider, path
+):
+    # mcp 1.30 wraps /register and /revoke in _cors(_body_limited(...)) with its own 4 MiB limit; /authorize is replaced by
+    # the consent endpoint, and FastMCP 3.4.11 rebuilds /token as cors_middleware(...) with no body limit of its own. Ours is
+    # put around whatever the framework built (BodyLimit(route.endpoint)), so it is the first thing a request meets.
+    from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
+
+    provider = make_provider(state_dir)
+    (route,) = [r for r in provider.get_routes("/mcp") if getattr(r, "path", None) == path]
+    assert isinstance(route.endpoint, oauth_guard.BodyLimit) and route.endpoint.max_bytes == oauth_guard.MAX_BODY_BYTES == 16 * 1024
+    inner, node = [], route.endpoint.app
+    while node is not None:
+        if isinstance(node, RequestBodyLimitMiddleware):
+            inner.append(node.max_body_size)
+        node = getattr(node, "app", None)
+    if path in ("/authorize", "/token"):
+        assert inner == []  # the consent endpoint is ours; FastMCP's own /token handler has no limit of its own: only ours
+    else:
+        assert inner == [DEFAULT_MAX_REQUEST_BODY_SIZE]  # mcp's own, 4 MiB, behind ours
+        assert inner[0] > route.endpoint.max_bytes
+
+
 # --------------------------------------------------------------------------
 # OPTIONS on the real routes: the routes answer it, so it must not be a way around the cap or the limiter
 # --------------------------------------------------------------------------
@@ -3089,8 +3134,11 @@ async def test_a_multipart_request_with_credentials_is_read_by_the_handler_throu
         assert reply.status_code == 200 and reply.content == b""
 
 
-# Content-Type values that python-multipart's parse_options_header (what Starlette asks) reads as multipart/form-data although a
-# plain split at ';' does not: the guard used to pass them on unread and the handler then answered with an unhandled 500.
+# Content-Type values with a junk suffix on the media type. python-multipart before 0.0.33 read the part before the first
+# ';' with its '=' suffix stripped, so these were multipart/form-data to Starlette (and, for a body that did not parse, a 500 that
+# the guard turned into a 400). python-multipart 0.0.33 (Starlette 1.10 asks the same function) keeps the suffix, so the type
+# is "multipart/form-data=" and so on: neither multipart nor urlencoded, Starlette reads an empty form and the handler gives
+# its own answer for a request without credentials. The guard asks the same function, so it agrees, and passes them on unread.
 ODD_MULTIPART_TYPES = [
     "multipart/form-data=; boundary=x",
     "MULTIPART/FORM-DATA=1;boundary=x",
@@ -3100,7 +3148,7 @@ ODD_MULTIPART_TYPES = [
 
 @pytest.mark.parametrize("path", ["/token", "/revoke"])
 @pytest.mark.parametrize("content_type", ODD_MULTIPART_TYPES)
-async def test_a_content_type_that_only_starlette_reads_as_multipart_is_a_clean_400_not_a_500(
+async def test_a_content_type_with_a_suffix_on_the_media_type_is_no_form_for_starlette_and_never_a_500(
     state_dir, make_provider, serve, monkeypatch, caplog, path, content_type
 ):
     capture(caplog)
@@ -3108,8 +3156,22 @@ async def test_a_content_type_that_only_starlette_reads_as_multipart_is_a_clean_
     ran = handler_spies(provider, monkeypatch)
     async with serve(provider) as gate:
         reply = await gate.at().post(path, content=b"hello world", headers={"content-type": content_type})
-    assert reply.status_code == 400 and reply.json() == {"error": "invalid_request", "error_description": "The request is not valid."}
-    assert ran == [] and lines(caplog, "oauth-guard") == [f"body outcome=bad_form path={path} ip={OPERATOR_IP}"]
+    # not multipart, so the guard does not read the body; Starlette reads an empty form and the handler answers its own 401
+    assert reply.status_code == 401 and reply.json()["error"] == WITHOUT_CREDENTIALS[path]
+    assert ran == [] and lines(caplog, "oauth-guard") == []  # no bad_form: the guard had nothing to refuse
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info]
+
+
+@pytest.mark.parametrize("path", ["/token", "/revoke"])
+@pytest.mark.parametrize("content_type", ODD_MULTIPART_TYPES)
+async def test_a_body_that_would_not_parse_as_multipart_is_not_a_500_under_any_of_those_types(
+    state_dir, make_provider, serve, caplog, path, content_type
+):
+    capture(caplog)
+    provider = make_provider(state_dir)
+    async with serve(provider) as gate:
+        reply = await gate.at().post(path, content=MULTIPART_THAT_DOES_NOT_PARSE["a header that is not one"], headers={"content-type": content_type})
+    assert reply.status_code < 500 and reply.status_code in (400, 401)
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info]
 
 
@@ -3118,8 +3180,49 @@ def test_the_guard_and_starlette_agree_on_what_a_multipart_form_is(content_type)
     from python_multipart.multipart import parse_options_header
 
     scope = {"type": "http", "headers": [(b"content-type", content_type.encode())]}
-    assert parse_options_header(content_type)[0] == b"multipart/form-data"
-    assert oauth_guard._is_multipart_form(scope) is True
+    assert parse_options_header(content_type)[0] != b"multipart/form-data"  # python-multipart 0.0.33: not a multipart form
+    assert oauth_guard._is_multipart_form(scope) is False  # and the guard asks the same function
+
+
+URLENCODED = "application/x-www-form-urlencoded"
+
+
+@pytest.mark.parametrize("path", ["/token", "/revoke"])
+@pytest.mark.parametrize(
+    "body",
+    [b"a&" * 1500, b"&".join(b"f%d=1" % n for n in range(1001))],
+    ids=["1500 fields", "1001 fields"],
+)
+async def test_an_urlencoded_body_over_starlettes_limits_is_the_oauth_400_and_never_reaches_the_handler(
+    state_dir, make_provider, serve, monkeypatch, caplog, path, body
+):
+    # Starlette 1.10 refuses more than 1000 fields with its own plain text 400; the guard reads the body first, so the answer
+    # is the OAuth JSON error and the journal gets the bad_form line, as for a multipart body that does not parse.
+    capture(caplog)
+    provider = make_provider(state_dir)
+    ran = handler_spies(provider, monkeypatch)
+    async with serve(provider) as gate:
+        reply = await gate.at().post(path, content=body, headers={"content-type": URLENCODED})
+    assert reply.status_code == 400 and reply.headers["content-type"].startswith("application/json")
+    assert reply.json() == {"error": "invalid_request", "error_description": "The request is not valid."}
+    assert ran == [] and lines(caplog, "oauth-guard") == [f"body outcome=bad_form path={path} ip={OPERATOR_IP}"]
+
+
+@pytest.mark.parametrize("path", ["/token", "/revoke"])
+async def test_an_urlencoded_body_that_parses_still_reaches_the_handler(state_dir, make_provider, serve, path):
+    provider = make_provider(state_dir)
+    async with serve(provider) as gate:
+        reply = await gate.at().post(path, content=b"a=1&b=2", headers={"content-type": URLENCODED})
+    assert reply.status_code == 401 and reply.json()["error"] == WITHOUT_CREDENTIALS[path]  # the handler's answer, not the guard's
+
+
+def test_the_guard_reads_a_body_as_urlencoded_exactly_when_starlette_does():
+    from python_multipart.multipart import parse_options_header
+
+    for value in (URLENCODED, "Application/X-WWW-Form-Urlencoded; charset=utf-8", "application/x-www-form-urlencoded=x", "text/plain", "multipart/form-data; boundary=x", ""):
+        scope = {"type": "http", "headers": [(b"content-type", value.encode())]}
+        assert oauth_guard._is_urlencoded_form(scope) is (parse_options_header(value)[0] == b"application/x-www-form-urlencoded"), value
+    assert oauth_guard._is_urlencoded_form({"type": "http", "headers": []}) is False
 
 
 def test_the_guard_decides_like_starlette_for_every_type_in_a_list_and_fails_closed_when_it_cannot_read_the_header(monkeypatch):
@@ -3159,10 +3262,14 @@ async def test_the_form_guard_hands_a_body_that_parses_on_unchanged_and_passes_o
         await Response("ok")(scope, receive, send)
 
     passes_by = oauth_guard.FormGuard(silent, path="/x")
-    for headers in ([("content-type", FORM)], [("content-type", "application/json")], [], [("content-type", "multipart/mixed; boundary=x")]):
+    for headers in ([("content-type", "application/json")], [], [("content-type", "multipart/mixed; boundary=x")]):
         status, _, reads, _ = await run_asgi(passes_by, headers=headers, chunks=(b"\xc0\x80garbage",))
-        assert status == 200 and reads == 0, headers  # not a multipart form: not read, not parsed, not refused
-    assert len(calls) == 4
+        assert status == 200 and reads == 0, headers  # no form by Starlette's reading: not read, not parsed, not refused
+    assert len(calls) == 3
+    # an urlencoded body is a form to Starlette too (limits of 1000 fields and 1 MB): the guard reads it, then hands it on unchanged
+    urlencoded = Recorder()
+    status, _, _, _ = await run_asgi(oauth_guard.FormGuard(urlencoded, path="/x"), headers=[("content-type", FORM)], chunks=(b"a=1&b=", b"2"))
+    assert status == 200 and urlencoded.bodies == [b"a=1&b=2"]
 
 
 async def test_the_form_guard_refuses_what_does_not_parse_holds_its_own_limit_and_lets_the_handlers_own_errors_through(caplog):
@@ -3455,28 +3562,38 @@ async def test_a_password_that_is_blanked_after_the_provider_was_built_stops_get
         provider.get_routes("/mcp")
 
 
-VERSION_CASES = [
-    ({"fastmcp": "3.2.4", "mcp": "1.27.0"}, True),
-    ({"fastmcp": "3.2.0", "mcp": "1.27.9"}, True),
-    ({"fastmcp": "3.2", "mcp": "1.27"}, True),
-    ({"fastmcp": "3.2.9.dev1", "mcp": "1.27.1"}, True),
-    ({"fastmcp": "3.3.0", "mcp": "1.27.0"}, False),
-    ({"fastmcp": "3.1.9", "mcp": "1.27.0"}, False),
-    ({"fastmcp": "4.0.0", "mcp": "1.27.0"}, False),
-    ({"fastmcp": "2.14.0", "mcp": "1.27.0"}, False),
-    ({"fastmcp": "3.20.1", "mcp": "1.27.0"}, False),  # starts like 3.2 and is 3.20
-    ({"fastmcp": "3.2.4", "mcp": "1.28.0"}, False),
-    ({"fastmcp": "3.2.4", "mcp": "1.2.7"}, False),
-    ({"fastmcp": "3.2.4", "mcp": "1.270.0"}, False),
-    ({"fastmcp": "3.2.4", "mcp": "2.0.0"}, False),
-    ({"fastmcp": "3.2.4", "mcp": None}, False),  # not installed
-    ({"fastmcp": None, "mcp": "1.27.0"}, False),
-    ({"fastmcp": "", "mcp": "1.27.0"}, False),
+_BASE_CASES = [
+    ({"fastmcp": "3.4.11", "mcp": "1.30.0"}, True),
+    ({"fastmcp": "3.4.0", "mcp": "1.30.9"}, True),
+    ({"fastmcp": "3.4", "mcp": "1.30"}, True),
+    ({"fastmcp": "3.4.9.dev1", "mcp": "1.30.1"}, True),
+    ({"fastmcp": "3.5.0", "mcp": "1.30.0"}, False),
+    ({"fastmcp": "3.3.9", "mcp": "1.30.0"}, False),
+    ({"fastmcp": "3.2.4", "mcp": "1.30.0"}, False),  # the series of the release before the security upgrade
+    ({"fastmcp": "4.0.0", "mcp": "1.30.0"}, False),
+    ({"fastmcp": "2.14.0", "mcp": "1.30.0"}, False),
+    ({"fastmcp": "3.40.1", "mcp": "1.30.0"}, False),  # starts like 3.4 and is 3.40
+    ({"fastmcp": "3.4.11", "mcp": "1.31.0"}, False),
+    ({"fastmcp": "3.4.11", "mcp": "1.27.0"}, False),  # the series of the release before the security upgrade
+    ({"fastmcp": "3.4.11", "mcp": "1.3.0"}, False),
+    ({"fastmcp": "3.4.11", "mcp": "1.300.0"}, False),
+    ({"fastmcp": "3.4.11", "mcp": "2.0.0"}, False),
+    ({"fastmcp": "3.4.11", "mcp": None}, False),  # not installed
+    ({"fastmcp": None, "mcp": "1.30.0"}, False),
+    ({"fastmcp": "", "mcp": "1.30.0"}, False),
+]
+# fastmcp 3.4 is a metadata wrapper; the code is in fastmcp-slim, which is checked too (it follows fastmcp unless a case says otherwise)
+VERSION_CASES = [({**versions, "fastmcp-slim": versions["fastmcp"]}, fine) for versions, fine in _BASE_CASES] + [
+    ({"fastmcp": "3.4.11", "fastmcp-slim": "3.4.11", "mcp": "1.30.0"}, True),
+    ({"fastmcp": "3.4.11", "fastmcp-slim": "3.5.0", "mcp": "1.30.0"}, False),  # the wrapper is right, the code is not
+    ({"fastmcp": "3.4.11", "fastmcp-slim": "3.3.9", "mcp": "1.30.0"}, False),
+    ({"fastmcp": "3.4.11", "fastmcp-slim": None, "mcp": "1.30.0"}, False),  # not installed
+    ({"fastmcp": "3.4.11", "fastmcp-slim": "", "mcp": "1.30.0"}, False),
 ]
 
 
-@pytest.mark.parametrize("versions, fine", VERSION_CASES, ids=[f"fastmcp {v['fastmcp']} mcp {v['mcp']}" for v, _ in VERSION_CASES])
-def test_the_gate_starts_only_on_fastmcp_3_2_and_mcp_1_27(tmp_path, monkeypatch, versions, fine):
+@pytest.mark.parametrize("versions, fine", VERSION_CASES, ids=[f"fastmcp {v['fastmcp']} slim {v['fastmcp-slim']} mcp {v['mcp']}" for v, _ in VERSION_CASES])
+def test_the_gate_starts_only_on_fastmcp_3_4_and_mcp_1_30(tmp_path, monkeypatch, versions, fine):
     monkeypatch.setattr(oauth_guard, "installed_version", versions.get)
     target = tmp_path / "oauth-state"
     if fine:
@@ -3500,7 +3617,8 @@ def oauth_guard_ok(name: str, version: str) -> bool:
 
 
 def test_the_versions_installed_here_are_the_ones_the_gate_was_checked_against():
-    assert oauth_guard.installed_version("fastmcp").startswith("3.2.") and oauth_guard.installed_version("mcp").startswith("1.27.")
+    assert oauth_guard.installed_version("fastmcp-slim").startswith("3.4.")
+    assert oauth_guard.installed_version("fastmcp").startswith("3.4.") and oauth_guard.installed_version("mcp").startswith("1.30.")
     assert oauth_guard.installed_version("a-package-that-does-not-exist") is None
     oauth_guard.check_framework_versions()  # a package upgrade that moves either series fails here, on purpose
 
@@ -3520,8 +3638,8 @@ def test_a_package_whose_metadata_cannot_be_read_counts_as_not_installed_and_sto
 async def test_a_framework_that_changes_after_the_provider_was_built_stops_get_routes(state_dir, make_provider, monkeypatch):
     provider = make_provider(state_dir)
     assert provider.get_routes("/mcp")
-    monkeypatch.setattr(oauth_guard, "installed_version", {"fastmcp": "3.3.0", "mcp": "1.27.0"}.get)
-    with pytest.raises(VersionGuardError, match="fastmcp 3.3.0"):
+    monkeypatch.setattr(oauth_guard, "installed_version", {"fastmcp": "3.5.0", "fastmcp-slim": "3.5.0", "mcp": "1.30.0"}.get)
+    with pytest.raises(VersionGuardError, match="fastmcp 3.5.0"):
         provider.get_routes("/mcp")
 
 

@@ -1506,7 +1506,7 @@ def test_the_get_invoice_docstring_says_what_a_line_and_an_attachment_are():
     doc = flat(inspect.getdoc(invoices.get_invoice))
     assert "status, totals, amount due, every line and the attachments" in doc
     assert "A bundle is one line and its parts are in SubItems" in doc
-    assert "An attachment Url is a temporary link: use it now, never store it." in doc
+    assert "An attachment Url is a temporary link, valid for one hour: use it now, never store it." in doc
     assert "A Void invoice can still show AmountDue: read Status first." in doc
     assert "Side effects" not in doc
 

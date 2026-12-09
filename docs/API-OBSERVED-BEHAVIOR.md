@@ -8,7 +8,7 @@ production does.
 
 How to read it. Each entry gives the date it was seen (UTC dates; the hour is mostly not
 recorded), what the published spec said at that time, what production did, and what this server
-does about it. Everything here was observed with live calls, except entries 5, 7, 17, 18, 20 and 28,
+does about it. Everything here was observed with live calls, except entries 5, 7, 17, 18, 20, 28 and 36,
 which rest on the published description, its changelog or its text and say so, and the parts of entries
 23 to 26, 32 and 34 that say they rest on the published text or were not measured. Every write was made against a test client, and the
 reads of 2026-10-17 and 2026-10-24 were read-only requests. Production can change at any time, so
@@ -416,6 +416,8 @@ the live test harness (`docs/why/07-live-test-harness.txt`) is run after any Gor
   shows it). A region code given without its phone is refused by `create_contact` before any request and
   by `update_contact` after its read and before any write, when the contact has no such phone.
 
+Superseded in part on 2026-12-04: the update became partial (entry 37).
+
 ## 33. Size limits of a document (2026-10-24)
 
 - Spec said: a title is at most 200 characters; no limit is stated for the body.
@@ -452,3 +454,38 @@ the live test harness (`docs/why/07-live-test-harness.txt`) is run after any Gor
 - This server: `create_contract` and `update_contract` (gated) were held back, registered under no setting, in 1.5.1 and
   1.5.2, and are registered again in 1.6.0. `create_contract` sends no start date when you leave it out, and its text says
   Gorelo sets today in your account's time zone.
+
+## 36. Gorelo's release notes of 2026-11-13 (published text, nothing measured)
+
+- Gorelo said: its release notes of 2026-11-13 (a changelog, with no change to the API description) list two API fixes: records
+  with an id starting with "db" answered 404, and product numbering and reordering were wrong on contracts created through the
+  API. They also say documents can now be deleted in the app (they go to its Recycle Bin and can be restored), archived
+  documents can be opened without restoring them, public document links now always show the latest version, and the ticket
+  labels Unread and Pending are now Waiting on us and Waiting on them.
+- Production did: nothing was measured. The API description is unchanged (contract `b0850edb962d`, 170 operations, compared on
+  2026-11-14), so there is no new or removed operation, and no delete operation for documents.
+- This server: no workaround existed for either fix, so nothing was removed. Documents still have no delete tool because the API
+  has no such operation; `archive_document` says that Gorelo says its app can delete one. `awaiting_client` and the
+  `list_tickets` field `IsWaitingOnThem` name the label Waiting on them, and `unread_only` says that the notes rename the app
+  label Unread to Waiting on us. Which API field stands behind each app label is read from the wording of the notes and was
+  not measured: the published text of `IsUnread` is still "Whether the ticket is currently unread". A change to a document
+  whose public link is on is, by the notes, what the link shows at once.
+
+## 37. The contact update became partial (2026-12-04)
+
+- Seen: live writes on a throwaway contact.
+- Spec said: since the contract of 2026-12-04 (`46a5742d3069`) every field of `UpdateContactCommand` is optional and a field left
+  out keeps its value; the contact record's `Alias` is the secondary emails, comma-separated. A different `ClientId` deactivates
+  the contact and creates a new one with a new Id.
+- Production did: an empty body is a 400. A field left out was kept. `null` cleared `JobTitle`, `Department`, `TimeZone` and
+  `Description`, and so did an empty `Description`. `MobilePhone` `null` alone answered 200 and left the region code behind; a
+  null region code while the phone stayed was a 400; a phone without a region code when none was stored, and a region code
+  without a phone when none was stored, were 400s; a phone alone with a stored region code was accepted; both nulls cleared
+  both. `FirstName`, `PrimaryEmail` and `ClientId` `null` were ignored; a blank `FirstName` or `PrimaryEmail` was a 400;
+  `LastName` `""` blanked the last name (`null` kept it); `LocationId` `null` kept the location; `TagIds` and `SecondaryEmail`
+  `null` kept them and `[]` cleared them; the same `ClientId` kept the Id. The PATCH answer equalled a following GET, and
+  `Alias` was the secondary emails, null when there were none. Moving a contact to another client was NOT probed.
+- This server (1.7.2): `update_contact` sends only the caller's changes and never `ClientId`; clearing a phone also sends null
+  for its region code; it checks the answer against the read it made before the write. The old full-body approach (entries 6 and
+  32) would leave a cleared field as it was.
+

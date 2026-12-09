@@ -398,7 +398,7 @@ def test_the_constant_tables_match_the_spec_enums(spec_index):
 def test_the_docstrings_carry_what_the_documentation_requires():
     doc = {name: " ".join((spec.fn.__doc__ or "").split()) for name, spec in mine().items()}
     for fragment in (
-        "IsWaitingOnThem (renamed from IsAwaitingClient)",
+        "IsWaitingOnThem (\"Waiting on them\", was IsAwaitingClient)",
         "Sla.FirstResponse.ElapsedBusinessMinutes",
         "ChecklistSummary",
         "ContactId (null without a primary contact)",
@@ -4169,7 +4169,7 @@ def test_the_helpers_still_refuse_what_strict_typing_already_stops_before_the_to
 
 
 DESCRIPTION_LIMITS = {"update_ticket": 900, "list_tickets": 850, "search_tickets": 900}  # every other tool: 700 characters (list_tickets: the Sla fields of contract b0850edb962d; search_tickets: the early stop and the narrowing of exclude_closed, 1.7.0)
-PARAM_LIMIT = 190  # the view parameter names the fifteen fields of the summary (185 characters); every other text is under 160
+PARAM_LIMIT = 220  # the view parameter names the fifteen fields of the summary (185 characters), update_ticket.client_id names the two 409s of 1.7.3 (218); every other text is under 160
 # The size measure (json.dumps of each tool as a client lists it, summed). The advertised
 # schemas are compacted centrally (server.compact_input_schema: no null branches, no "default": null), so what the
 # module still controls is its descriptions. Measured 18314 bytes in 1.5.0 (16150 in 1.3.0; 1.5.0 added source_ids,
@@ -4193,3 +4193,19 @@ async def test_the_package_tool_list_does_not_grow_past_its_measured_size(server
     listed = [tool for tool in await list_tools(server) if tool.name in EXPECTED_TOOLS]
     total = sum(len(json.dumps(tool.model_dump(mode="json", exclude_none=True))) for tool in listed)
     assert total <= MODULE_BYTES_LIMIT, total
+
+
+# --------------------------------------------------------------------------
+# 1.7.1: the app's new labels (Gorelo's release notes of 2026-11-13, published text, not measured)
+# --------------------------------------------------------------------------
+
+
+async def test_the_two_waiting_filters_name_the_apps_new_labels(server):
+    props = {tool.name: tool.inputSchema["properties"] for tool in await list_tools(server) if tool.name in ("search_tickets", "create_ticket")}
+    unread = props["search_tickets"]["unread_only"]["description"]
+    waiting = props["search_tickets"]["awaiting_client"]["description"]
+    assert "Waiting on us" in unread and "IsUnread" in unread and "not measured" in unread and len(unread) <= 220
+    assert "Waiting on them" in waiting and "IsWaitingOnThem" in waiting and "Pending" not in waiting and len(waiting) <= 220
+    assert "Waiting on" not in props["create_ticket"]["is_unread"]["description"]  # the pairing of the field and the label is not measured
+    doc = " ".join((mine()["list_tickets"].fn.__doc__ or "").split())
+    assert 'IsWaitingOnThem ("Waiting on them"' in doc

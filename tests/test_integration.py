@@ -2,7 +2,7 @@
 
 These pin the tool surface: the exact tool names per toolset,
 the default exposure, destructive gating, MCP hints, LLM-facing metadata, and that every one of the
-170 spec operations (2026-11-05 contract, b0850edb962d) is either declared by a tool, forbidden, or deliberately
+172 spec operations (2026-12-08 contract, 533e6ec8e09e) is either declared by a tool, forbidden, or deliberately
 excluded. The 2026-10-12 contract added the custom asset create, update and hardware types (declared by tools) and
 GET /v1/api-keys and DELETE /v1/api-keys/{apiKeyId} (deliberately not exposed: no tool reaches /v1/api-keys at all).
 The 2026-10-17 contract (a7954b24844b) added fourteen operations and every one has a tool: the twelve document operations
@@ -50,6 +50,8 @@ EXPECTED = {
             "update_client_location", "create_client_domain", "update_client_domain", "list_contact_tags",
             # 1.7.0: the agent search (posture, offline days, operating system)
             "search_agents",
+            # 1.7.3 (contract 533e6ec8e09e, 172 operations): the contact tag writes
+            "create_contact_tag", "update_contact_tag",
         },
         "gated": {"delete_asset_type", "delete_client_location", "delete_client_domain", "delete_contact"},  # delete_contact: 1.5.2
     },
@@ -226,7 +228,7 @@ NEW_OPS_OF_THE_2026_10_29_CONTRACT = {
     },
     "PATCH /v1/clients/{clientId}/locations/{locationId}": {"update_client_location"},
     "DELETE /v1/clients/{clientId}/locations/{locationId}": {"delete_client_location"},
-    "GET /v1/contacts/tags": {"list_contact_tags"},
+    "GET /v1/contacts/tags": {"list_contact_tags", "create_contact_tag", "update_contact_tag"},  # the two 1.7.3 writes read the list back
     "POST /v1/contracts": {"create_contract"},
     "PATCH /v1/contracts/{contractId}": {"update_contract"},
     "GET /v1/documents/structured": {"list_structured_documents"},
@@ -269,15 +271,31 @@ def test_registry_matches_the_configured_surface_exactly():
         got_gated = {n for n, s in specs.items() if s.toolset == toolset and s.kind == "destructive"}
         assert got_regular == groups["regular"], (toolset, got_regular ^ groups["regular"])
         assert got_gated == groups["gated"], (toolset, got_gated ^ groups["gated"])
-    assert len(specs) == 163  # 92 tools in 1.2.0; 1.3.0 added get_custom_asset, list_deletions and the 17 document tools; 1.4.0 eight reads; 1.5.0 41 tools (1.5.1 and 1.5.2 held two of them back; 1.5.3 released them); 1.5.2 adds delete_contact; 1.6.0 adds list_sla_policies; 1.7.0 adds search_agents
+    assert len(specs) == 165  # 92 tools in 1.2.0; 1.3.0 added get_custom_asset, list_deletions and the 17 document tools; 1.4.0 eight reads; 1.5.0 41 tools (1.5.1 and 1.5.2 held two of them back; 1.5.3 released them); 1.5.2 adds delete_contact; 1.6.0 adds list_sla_policies; 1.7.0 adds search_agents; 1.7.3 adds create_contact_tag and update_contact_tag
     regular = {n for n, s in specs.items() if s.kind != "destructive"}
-    assert (len(regular), len(specs) - len(regular)) == (145, 18)  # (109, 10) until 1.5.0, which added 34 regular and 7 gated tools; 1.5.2 adds the gated delete_contact
-    assert len(declared) == 163 and {declared[n].kind for n in HELD_BEFORE_1_5_3} == {"destructive"}  # every declared tool is registrable
+    assert (len(regular), len(specs) - len(regular)) == (147, 18)  # (109, 10) until 1.5.0, which added 34 regular and 7 gated tools; 1.5.2 adds the gated delete_contact
+    assert len(declared) == 165 and {declared[n].kind for n in HELD_BEFORE_1_5_3} == {"destructive"}  # every declared tool is registrable
 
 
 def test_all_24_legacy_tool_names_still_exist():
     assert LEGACY_NAMES <= set(_specs_by_name())
     assert len(LEGACY_NAMES) == 24
+
+
+# The two operations of the 2026-12-08 contract (533e6ec8e09e), both declared by the 1.7.3 tag tools.
+NEW_OPS_OF_THE_2026_12_08_CONTRACT = {
+    "POST /v1/contacts/tags": {"create_contact_tag"},
+    "PATCH /v1/contacts/tags/{tagId}": {"update_contact_tag"},
+}
+
+
+def test_each_operation_the_2026_12_08_spec_added_is_declared_by_exactly_the_tools_meant_to_use_it(spec_index):
+    for op, expected in NEW_OPS_OF_THE_2026_12_08_CONTRACT.items():
+        assert op in spec_index.ops, op
+        assert {s.name for s in REGISTRY.specs if op in s.ops} == expected, op
+    # the two lists that became paged in the same contract are still declared by their one tool each
+    assert {s.name for s in REGISTRY.specs if "GET /v1/assets/agents/{agentAssetId}/apps" in s.ops} == {"list_agent_apps"}
+    assert {s.name for s in REGISTRY.specs if "GET /v1/assets/agents/{agentAssetId}/patches" in s.ops} == {"list_agent_patches"}
 
 
 def test_every_spec_operation_is_covered_or_deliberately_excluded(spec_index):
@@ -289,7 +307,7 @@ def test_every_spec_operation_is_covered_or_deliberately_excluded(spec_index):
     assert not declared & EXCLUDED_OPS
     uncovered = set(spec_index.ops) - declared - forbidden - EXCLUDED_OPS
     assert uncovered == set(), sorted(uncovered)
-    assert len(spec_index.ops) == 170
+    assert len(spec_index.ops) == 172
     # payments are recorded money: since 1.5.0 two tools READ them (list_payments, get_payment), but no tool declares a write
     # (POST /v1/payments, DELETE /v1/payments/{paymentId} stay excluded)
     assert not any("/v1/payments" in op and not op.startswith("GET ") for op in declared)
@@ -370,12 +388,12 @@ def test_each_operation_the_2026_10_29_spec_added_is_declared_by_exactly_the_too
 
 
 @pytest.mark.anyio
-async def test_default_toolsets_expose_100_tools_and_no_gated_ones(server_factory):
+async def test_default_toolsets_expose_102_tools_and_no_gated_ones(server_factory):
     server = server_factory(toolsets=frozenset(DEFAULT_TOOLSETS), destructive=False)
     names = {t.name for t in await list_tools(server)}
     expected = set().union(*(EXPECTED[ts]["regular"] for ts in DEFAULT_TOOLSETS))
     assert names == expected
-    assert len(names) == 100  # 99 until 1.7.0 added search_agents; 98 until 1.6.0 added list_sla_policies; 71 until 1.5.0 added 27 default-toolset tools; 63 until 1.4.0 added eight core reads; 58 until the 2026-10-12 contract added the three custom asset tools, 61 until the 2026-10-17 one added get_custom_asset and list_deletions
+    assert len(names) == 102  # 100 until 1.7.3 added create_contact_tag and update_contact_tag; 99 until 1.7.0 added search_agents; 98 until 1.6.0 added list_sla_policies; 71 until 1.5.0 added 27 default-toolset tools; 63 until 1.4.0 added eight core reads; 58 until the 2026-10-12 contract added the three custom asset tools, 61 until the 2026-10-17 one added get_custom_asset and list_deletions
     assert {"list_alerts", "get_invoice", "create_invoice", "get_custom_asset", "list_deletions"} <= names
     assert "create_approved_invoice" not in names  # it needs GORELO_ENABLE_DESTRUCTIVE as well
     assert not any("document" in name for name in names)  # the documents toolset is off by default
@@ -423,7 +441,7 @@ async def test_held_tools_are_registered_under_no_setting(server_factory, monkey
     assert not {t.name for t in await list_tools(server_factory(toolsets=everything, destructive=False))} & held
     # only the view that tests use registers them
     names = {t.name for t in await list_tools(server_factory(registry=REGISTRY.with_held(), toolsets=everything, destructive=True))}
-    assert held <= names and len(names) == 163
+    assert held <= names and len(names) == 165
 
 
 @pytest.mark.anyio
@@ -431,7 +449,7 @@ async def test_nothing_is_held_back_and_the_flag_registers_every_declared_tool(s
     assert common.HELD_TOOLS == frozenset()
     everything = frozenset(TOOLSETS)
     on = {t.name for t in await list_tools(server_factory(toolsets=everything, destructive=True))}
-    assert on == {spec.name for spec in REGISTRY.specs} and len(on) == 163
+    assert on == {spec.name for spec in REGISTRY.specs} and len(on) == 165
     # a list of gated names registers exactly them, the two contract writes included
     one = {t.name for t in await list_tools(server_factory(toolsets=frozenset({"billing"}), destructive=True, destructive_tools=frozenset(HELD_BEFORE_1_5_3)))}
     assert HELD_BEFORE_1_5_3 <= one and "delete_invoice" not in one
@@ -496,6 +514,9 @@ async def test_default_tools_list_stays_within_budget(server_factory):
     assert size < TOOLS_LIST_BUDGET_BYTES, size
 
 
+# For 1.7.3 the default tools/list measured 160_916 bytes (102 tools): the two contact tag writes (about 3_200 bytes), the Query, PageSize
+# and Cursor parameters and texts of list_agent_apps and list_agent_patches (about 1_500), and the sentences of list_contact_tags, update_ticket
+# and the product charge tools. The budget is that plus about 1 percent, rounded up to the next 100 (162_600).
 # For 1.7.0 the default tools/list measured 155_209 bytes (100 tools; 149_321 at 1.6.0): the new search_agents read, the ticket reference sentences on
 # the tools that take one ticket_id (a GUID, a number or a display number), the new search_tickets filters, the `view` parameter of
 # the list tools and auto_service_line on create_time_entry (the documents toolset, with the edits of update_document, is not in the
@@ -525,7 +546,7 @@ async def test_default_tools_list_stays_within_budget(server_factory):
 # same contract's sentence on the two device tools, 108 bytes for the update_client sentence that has the model compare
 # the returned Values with what it sent, and 103 bytes for the one that says update_client reads the client first. At 1.2.0
 # the budget left 891 bytes (about 1 percent) above that.
-TOOLS_LIST_BUDGET_BYTES = 156_800
+TOOLS_LIST_BUDGET_BYTES = 162_600
 MAX_TOOL_DESCRIPTION_CHARS = 900
 MAX_PARAM_DESCRIPTION_CHARS = 220
 

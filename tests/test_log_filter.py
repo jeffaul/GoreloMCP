@@ -1,11 +1,13 @@
 """server.LogValueFilter: the log records of a rejected call and of an error that carries a log summary lose their argument values (offline, no sockets).
 
-FastMCP logs a rejected tool call with logger.exception, and pydantic's ValidationError prints every
-offending argument (`input_value=...`). Those can be client names, emails, phone numbers or any other argument of a tool. An error that
-holds values the journal must not keep (update_client's alarm lists the previous values of custom fields,
-possibly a password or a licence key) says so with a log_summary attribute and is logged as that summary
-alone. main() installs the filter; these tests drive it with synthetic records, with a real rejected call
-and with a real alarm of update_client through the in-process fastmcp Client at INFO and at DEBUG.
+FastMCP 3.4 logs a rejected tool call as a WARNING whose detail is the list of pydantic error dicts, each with the
+offending argument under `input` (and pydantic's own ValidationError text prints `input_value=...`). Those can be client
+names, emails, phone numbers or any other argument of a tool. An error that holds values the journal must not keep
+(update_client's alarm lists the previous values of custom fields, possibly a password or a licence key) says so with a
+log_summary attribute and is logged as that summary alone wherever an exception still reaches a record (FastMCP 3.4 logs a
+ToolError with no exception text at all; only an exception that is not a FastMCPError still goes through logger.exception).
+main() installs the filter; these tests drive it with synthetic records, with a real rejected call and with a real alarm of
+update_client through the in-process fastmcp Client at INFO and at DEBUG.
 """
 
 import copy
@@ -479,11 +481,11 @@ async def test_fastmcps_own_log_of_a_rejected_call_carries_no_argument_values():
     arguments = {"name": {"first": SECRET}, "phone": SECRET}
     try:
         server = _server()
-        # control: as FastMCP ships, the record carries the value in its exception
+        # control: as FastMCP 3.4 ships, the WARNING of a rejected call prints the list of pydantic error dicts with `input`
         result = await call_tool_raw(server, "make_client", arguments)
         assert result.is_error
-        raw = [r for r in handler.records if "Error validating tool 'make_client'" in r.getMessage()]
-        assert raw and raw[0].exc_info and SECRET in str(raw[0].exc_info[1])
+        raw = [r for r in handler.records if "Invalid arguments for tool 'make_client'" in r.getMessage()]
+        assert raw and SECRET in raw[0].getMessage() and raw[0].levelno == logging.WARNING
 
         handler.records.clear()
         install_log_value_filter()
@@ -491,15 +493,107 @@ async def test_fastmcps_own_log_of_a_rejected_call_carries_no_argument_values():
         assert result.is_error
         assert handler.records, "FastMCP logged nothing about the rejected call: re-check what it logs"
         for record in handler.records:
-            assert SECRET not in record.getMessage(), record.getMessage()
+            assert SECRET not in everything_in(record), record.getMessage()
             assert record.exc_info is None or SECRET not in str(record.exc_info[1])
             assert record.exc_text is None or SECRET not in record.exc_text
-        sanitized = [r for r in handler.records if "Error validating tool 'make_client'" in r.getMessage()]
+        sanitized = [r for r in handler.records if "Invalid arguments for tool 'make_client'" in r.getMessage()]
         assert sanitized and sanitized[0].getMessage() == (
-            "Error validating tool 'make_client' [1 validation error(s), argument values omitted: name: string_type]"
+            "Invalid arguments for tool 'make_client': 1 validation error(s), argument values omitted: name: string_type"
         )
     finally:
         fastmcp_logger.removeHandler(handler)
+
+
+def pydantic_entries(value=SECRET):
+    """What `cause.errors(include_url=False)` returns, the detail FastMCP 3.4 logs for a rejected call: `input` holds the value."""
+    try:
+        TypeAdapter(dict[str, int]).validate_python({"name": value, "tags": [1, {"deep": value}]})
+    except ValidationError as exc:
+        return exc.errors(include_url=False)
+    raise AssertionError("expected a ValidationError")
+
+
+def test_control_the_detail_of_a_rejected_call_carries_the_value_before_the_filter():
+    record = record_for("Invalid arguments for tool %r: %s", None, args=("make_client", pydantic_entries()))
+    assert SECRET in record.getMessage()
+
+
+@pytest.mark.parametrize("fmt", ["Invalid arguments for tool %r: %s", "something else entirely: %s %s", "%r %s"])
+def test_a_list_of_pydantic_error_dicts_in_the_arguments_becomes_the_summary_whatever_the_wording(fmt):
+    record = record_for(fmt, None, args=("make_client", pydantic_entries()))
+    assert LogValueFilter().filter(record) is True  # never dropped
+    message = record.getMessage()
+    assert SECRET not in everything_in(record) and "name: int_parsing; tags: int_type" in message
+    assert "'input'" not in message and message.startswith(fmt.split("%")[0])
+    assert (record.levelno, record.name) == (logging.ERROR, "fastmcp.server.server")
+
+
+def test_the_pydantic_error_branch_of_fastmcp_logs_the_same_detail_and_is_covered_too():
+    exc = validation_error()
+    record = record_for("Invalid arguments for tool %r: %s", None, args=("make_client", exc.errors(include_url=False)))
+    record.levelno = logging.WARNING
+    LogValueFilter().filter(record)
+    assert SECRET not in everything_in(record) and "argument values omitted" in record.getMessage()
+
+
+def test_a_dict_with_an_input_key_loses_it_wherever_it_is_nested_in_the_arguments():
+    nested = {"detail": [{"input": SECRET, "other": 1}], "ctx": {"given": SECRET}, "ok": "kept"}
+    record = record_for("got %s and %s", None, args=("t", nested))
+    LogValueFilter().filter(record)
+    assert SECRET not in everything_in(record) and "kept" in record.getMessage()
+    single = record_for("got %(detail)s", None)
+    single.args = {"detail": {"input": SECRET, "loc": ("a",), "type": "x"}}
+    LogValueFilter().filter(single)
+    assert SECRET not in everything_in(single) and "a: x" in single.getMessage()
+
+
+def test_a_message_already_formatted_with_the_error_list_is_cut_at_the_list():
+    text = f"Invalid arguments for tool 'make_client': {pydantic_entries()}"
+    record = record_for(text, None)
+    LogValueFilter().filter(record)
+    assert SECRET not in everything_in(record)
+    assert record.getMessage().startswith("Invalid arguments for tool 'make_client': ")
+    assert "withheld" in record.getMessage()
+    clean = record_for("Invalid arguments for tool 'x': Input should be a valid string", None)
+    LogValueFilter().filter(clean)
+    assert clean.getMessage() == "Invalid arguments for tool 'x': Input should be a valid string"
+
+
+def test_a_warning_with_the_str_detail_of_a_non_pydantic_cause_keeps_its_text():
+    record = record_for("Invalid arguments for tool %r: %s", None, args=("t", "name: Field required"))
+    LogValueFilter().filter(record)
+    assert record.getMessage() == "Invalid arguments for tool 't': name: Field required"
+
+
+async def test_a_tool_that_raises_a_private_error_that_is_not_a_toolerror_is_logged_as_its_summary():
+    # the one branch of FastMCP 3.4 that still logs an exception with its chain (`logger.exception`): any exception that
+    # is not a FastMCPError and not a validation error. The mark still cuts it. (The tools of this server raise ToolError.)
+    held = clients_module._CustomField("Licence", True, SECRET)
+    alarm = clients_module._collateral_error([(42, held, "now reads unset")], [], 9101)
+    server = FastMCP("t")
+
+    @server.tool
+    async def raises_the_alarm() -> dict:
+        """Raises an unwrapped private error."""
+        raise alarm
+
+    handler = ListHandler()
+    fastmcp_logger = logging.getLogger("fastmcp")
+    fastmcp_logger.addHandler(handler)
+    try:
+        with quiet_loggers(("fastmcp",), logging.ERROR):
+            await call_tool_raw(server, "raises_the_alarm")  # control: the value reaches the record with its traceback
+            (raw,) = [r for r in handler.records if r.levelno >= logging.ERROR]
+            assert raw.exc_info and SECRET in everything_in(raw)
+            handler.records.clear()
+            install_log_value_filter()
+            await call_tool_raw(server, "raises_the_alarm")
+    finally:
+        remove_log_value_filter()
+        fastmcp_logger.removeHandler(handler)
+    (failure,) = [r for r in handler.records if r.levelno >= logging.ERROR]
+    assert failure.exc_info is None and SECRET not in everything_in(failure)
+    assert failure.getMessage() == f"Error calling tool 'raises_the_alarm' [{alarm.log_summary}]"
 
 
 # --------------------------------------------------------------------------
@@ -508,8 +602,10 @@ async def test_fastmcps_own_log_of_a_rejected_call_carries_no_argument_values():
 #
 # update_client reads the client, writes, and reads it again. When a custom field that was not in the call has changed, it
 # raises an error whose text for the model lists the previous values (they are needed to put the fields back, and may be a
-# password or a licence key). FastMCP logs a failed tool with logger.exception, which prints the whole chain with its
-# messages, so the error is marked (CollateralChangeError.log_summary) and the filter logs it as that summary alone.
+# password or a licence key). FastMCP 3.2 logged a failed tool with logger.exception, which printed the whole chain with its
+# messages; FastMCP 3.4 logs a ToolError (what the tool wrapper turns every failure into) as `Error calling tool <name>` with
+# no exception text, so the record is clean by itself. The error stays marked (CollateralChangeError.log_summary) and the
+# filter logs it as that summary alone wherever an exception still reaches a record (the unwrapped case is tested above).
 # FastMCP also logs the arguments of every call in a DEBUG line (fastmcp.server.mixins.mcp_operations): those are the
 # values the caller sent, at DEBUG only, a line this server leaves as FastMCP writes it.
 
@@ -574,7 +670,8 @@ UNCHECKED_LOG_TEXT = (
 )
 BOOM = error_envelope(500, [("070101", "Boom.")])
 FLOWS = [
-    # (what the second read answers, what the PATCH answers, the text FastMCP's record carries instead of the exception)
+    # (what the second read answers, what the PATCH answers, the text the filter logs instead of the exception when one
+    # still reaches a record; FastMCP 3.4 logs a ToolError with the tool name only)
     pytest.param(envelope(READ_AFTER), envelope(READ_AFTER), ALARM_LOG_TEXT, id="another-field-changed"),
     pytest.param(envelope(READ_AFTER), envelope(None), ALARM_LOG_TEXT, id="the-answer-is-unusable-and-a-field-changed"),
     pytest.param(BOOM, envelope(READ_AFTER), UNCHECKED_LOG_TEXT, id="the-second-read-fails"),
@@ -630,10 +727,10 @@ async def test_the_previous_values_in_the_error_reach_the_model_but_no_log_recor
     assert records, "nothing was logged: check what FastMCP logs for a failed tool"
     for record in records:
         assert PREVIOUS not in everything_in(record), (record.name, record.getMessage())
-    # the one record FastMCP writes for the failed tool: the summary instead of the exception
+    # the one record FastMCP 3.4 writes for the failed tool: the tool name, no exception and no text of it
     (failure,) = [r for r in records if r.name == "fastmcp.server.server" and r.levelno >= logging.ERROR]
-    assert failure.exc_info is None and failure.exc_text is None and failure.args is None
-    assert failure.getMessage() == logged
+    assert not failure.exc_info and failure.exc_text is None
+    assert failure.getMessage() == "Error calling tool 'update_client'"
     # the values the caller sent are in no record at INFO; at DEBUG FastMCP's own line with the arguments of a call has them
     carrying_the_sent_value = {r.name for r in records if SENT in everything_in(r)}
     if level == logging.INFO:
@@ -643,21 +740,23 @@ async def test_the_previous_values_in_the_error_reach_the_model_but_no_log_recor
 
 
 @pytest.mark.parametrize("second_read, patch_answer, logged", ALL_FLOWS)
-async def test_control_without_the_filter_the_exception_carries_the_previous_value_into_the_log(
+async def test_control_fastmcp_itself_logs_no_exception_text_of_a_toolerror_even_without_the_filter(
     server_factory, mock_gorelo, second_read, patch_answer, logged
 ):
-    # proves the checks above can fail: the same call, the same records, but nothing installed
+    # FastMCP 3.4 logs a FastMCPError with exc_info=False and the tool name only. This control pins that upstream behavior: if a
+    # later FastMCP logs the exception again, this fails and the filter (tested in the unwrapped case above) is what protects.
     route_flow(mock_gorelo, second_read, patch_answer)
     server = server_factory(toolsets={"core"})
     with logs_at(logging.INFO, filtered=False) as records:
         result = await call_tool_raw(server, "update_client", CALL)
     assert result.is_error
     (failure,) = [r for r in records if r.name == "fastmcp.server.server" and r.levelno >= logging.ERROR]
-    assert failure.exc_info is not None and PREVIOUS in everything_in(failure)
+    assert not failure.exc_info and PREVIOUS not in everything_in(failure)
+    assert failure.getMessage() == "Error calling tool 'update_client'"
 
 
-async def test_an_error_that_holds_no_previous_value_is_logged_with_its_traceback_as_before(server_factory, mock_gorelo):
-    # only the marked alarm is cut: a plain refusal by Gorelo keeps the record FastMCP wrote
+async def test_an_error_that_holds_no_previous_value_is_logged_as_fastmcp_wrote_it(server_factory, mock_gorelo):
+    # a plain refusal by Gorelo keeps the record FastMCP wrote (FastMCP 3.4: the tool name, no exception)
     mock_gorelo.on("GET", CLIENT_9101, envelope(READ_BEFORE))
     mock_gorelo.on("PATCH", CLIENT_9101, error_envelope(400, [("070101", "Custom field 'Region' is required.")]))
     server = server_factory(toolsets={"core"})
@@ -665,7 +764,7 @@ async def test_an_error_that_holds_no_previous_value_is_logged_with_its_tracebac
         result = await call_tool_raw(server, "update_client", CALL)
     assert result.is_error
     (failure,) = [r for r in records if r.name == "fastmcp.server.server" and r.levelno >= logging.ERROR]
-    assert failure.exc_info is not None and failure.getMessage() == "Error calling tool 'update_client'"
+    assert not failure.exc_info and failure.getMessage() == "Error calling tool 'update_client'"
 
 
 READ_SENT_SHOWS = client_with(custom_field(41, "Region", SENT), custom_field(42, "Licence", PREVIOUS))

@@ -3280,3 +3280,14 @@ async def test_the_sort_by_enum_has_the_member_order_the_other_list_tools_pin(se
         assert tools[name].inputSchema["properties"]["sort_by"]["enum"] == ["updatedOn", "createdOn"], name
     assert tools["list_documents"].inputSchema["properties"]["sort_by"]["enum"] == ["updatedOn", "createdOn", "documentOrder"]
     assert tools["list_documents"].inputSchema["properties"]["sort_order"]["enum"] == ["asc", "desc"]
+
+
+# --------------------------------------------------------------------------
+# 1.7.1: the app can delete a document (Gorelo's release notes of 2026-11-13, published text, not measured)
+# --------------------------------------------------------------------------
+
+
+async def test_archive_document_says_the_app_can_delete_but_this_server_cannot(server):
+    tool = next(t for t in await list_tools(server) if t.name == "archive_document")
+    text = " ".join(tool.description.split())
+    assert "Documents cannot be deleted through this server" in text and "Gorelo says its app can now delete one" in text and "Recycle Bin" in text and len(text) <= 900

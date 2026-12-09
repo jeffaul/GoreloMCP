@@ -931,7 +931,7 @@ async def list_project_comments(
     page_size: Annotated[int, Field(description="Comments per page, 1-200 (clamped).")] = 50,
     cursor: Annotated[str | None, Field(description="next_cursor from the previous page.")] = None,
 ) -> dict:
-    """List a project's comments, newest first, or one task's comments when task_id is given. Returns one page. Rows carry Reactions (the ReactionId and UserId of each reaction). Task rows can have BodyTruncated true: read that comment with get_project_comment for the full body. Attachment urls are temporary links: use them now, or read the comment again for a fresh one; never store them. Gorelo may still return deleted comments with their body.
+    """List a project's comments, newest first, or one task's comments when task_id is given. Returns one page. Rows carry Reactions (the ReactionId and UserId of each reaction). Task rows can have BodyTruncated true: read that comment with get_project_comment for the full body. Attachment urls are temporary links, valid for one hour: use them now, or read the comment again for a fresh one; never store them. Gorelo may still return deleted comments with their body.
     Paging: pass next_cursor back as cursor with the SAME filters until has_more is false.
     """
     pid = guid("project_id", project_id)
@@ -992,7 +992,7 @@ async def get_project_comment(
         str | None, Field(description="Task id (list_project_tasks); for a task comment.")
     ] = None,
 ) -> dict:
-    """Get one comment of a project, or of one task when task_id is given, with its full body. It carries Reactions (the ReactionId and UserId of each reaction). On a task comment a null BodyHtml means the stored body could not be reached, not that the comment is empty. Attachment urls are temporary links: use them now, or read the comment again for a fresh one; never store them. A deleted comment may still be returned with its body."""
+    """Get one comment of a project, or of one task when task_id is given, with its full body. It carries Reactions (the ReactionId and UserId of each reaction). On a task comment a null BodyHtml means the stored body could not be reached, not that the comment is empty. Attachment urls are temporary links, valid for one hour: use them now, or read the comment again for a fresh one; never store them. A deleted comment may still be returned with its body."""
     ids = _comment_ids(project_id, comment_id, task_id)
     op = GET_PROJECT_COMMENT if task_id is None else GET_TASK_COMMENT
     data = await client_of(ctx).get_one(op, path_params=ids, tool="get_project_comment")

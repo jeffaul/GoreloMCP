@@ -62,6 +62,7 @@ CORE_TOOLS = {
     "update_agent", "list_policies", "get_policy", "list_asset_tags", "create_asset_type", "update_asset_type",
     "list_client_types", "list_client_custom_fields", "get_client_location", "create_client_location", "update_client_location",
     "create_client_domain", "update_client_domain", "list_contact_tags",
+    "create_contact_tag", "update_contact_tag",  # 1.7.3 (contract 533e6ec8e09e)
 }
 
 
@@ -138,7 +139,7 @@ def core_specs():
 
 def test_every_core_tool_is_registered_once_in_the_core_toolset():
     specs = core_specs()
-    assert sorted(spec.name for spec in specs) == sorted(CORE_TOOLS) and len(CORE_TOOLS) == 44  # 16 until list_alerts joined, 17 until 1.4.0 added eight (25), 1.5.0 added 19 regular ones
+    assert sorted(spec.name for spec in specs) == sorted(CORE_TOOLS) and len(CORE_TOOLS) == 46  # 16 until list_alerts joined, 17 until 1.4.0 added eight (25), 1.5.0 added 19 regular ones, 1.7.3 the two contact tag writes
     assert {spec.toolset for spec in specs} == {"core"}
 
 
@@ -155,7 +156,7 @@ def test_only_the_update_and_set_tools_overwrite_data():
     # 1.5.0 added set_alert_status and the update tools of agents, asset types, client locations and client domains
     assert overwriting == {
         "update_client", "update_contact", "set_alert_status", "update_agent", "update_asset_type", "update_client_location",
-        "update_client_domain",
+        "update_client_domain", "update_contact_tag",
     }
     assert {name for name in overwriting if not name.startswith(("update_", "set_"))} == set()
 
@@ -235,6 +236,8 @@ ID_PARAMS = {
     "get_policy": ["policy_id"],
     "update_agent": ["contact_id", "hardware_type_id"],
     "update_asset_type": ["asset_type_id"],
+    "create_contact_tag": ["raise_ticket_priority_id"],  # 1.7.3
+    "update_contact_tag": ["raise_ticket_priority_id", "tag_id"],
     "list_agents": ["status_ids", "client_ids"],
     "list_custom_assets": ["client_ids"],
     "post_alert": ["client_id"],
@@ -264,6 +267,8 @@ BASE_ARGS = {
     "get_policy": {"policy_id": 1},
     "update_agent": {"agent_id": uid(1), "contact_id": 1},
     "update_asset_type": {"asset_type_id": 1, "name": "N"},
+    "create_contact_tag": {"name": "N", "raise_ticket_priority_id": 2},
+    "update_contact_tag": {"tag_id": 1, "name": "N", "raise_ticket_priority_id": 2},
     "list_agents": {},
     "list_custom_assets": {},
     "post_alert": {"name": "n", "client_id": 1, "resource": "r", "severity": 1},
@@ -345,8 +350,8 @@ TYPICAL_PARAMETER = 160
 # 1.5.0: update_client_location (795) says that it reads the location first and that a current billing contact left off
 # is refused unless remove_billing_contact_ids names it
 DESCRIPTION_OVERRIDES = {"update_client": 810, "set_alert_status": 860, "update_agent": 875, "update_client_location": 800}
-# update_contact.secondary_email says that the API cannot show the list, that the user sees it in the Gorelo app, and so that the
-# model asks the user for the complete list before it replaces it: 203 measured
+# update_contact.secondary_email says that the list replaces all of them, that the current ones are get_contact's Alias and so
+# that adding one means sending them all: 171 measured
 # update_client_location.billing_contact_ids says that the list is the COMPLETE new one, where the current one is read (get_client_location)
 # and that a current contact left off is refused unless named in remove_billing_contact_ids: 190 measured
 PARAMETER_OVERRIDES = {("update_contact", "secondary_email"): 205, ("update_client_location", "billing_contact_ids"): 190}
@@ -382,7 +387,9 @@ async def test_every_core_tool_and_parameter_description_stays_within_the_size_l
 # is that plus about 1 percent, rounded up to the next 100.
 # For 1.7.0 the group measures 58_612 bytes: the `view` parameter and the longer text of list_agents, the ticket reference
 # text of set_alert_status and the `version` of health_check. The limit is that plus about 1 percent, rounded up to the next 100.
-CORE_BUDGET_BYTES = 59_200
+# For 1.7.3 the group measures 63_673 bytes: the two contact tag writes, the paging parameters of list_agent_apps and list_agent_patches
+# and the list_contact_tags text. The limit is that plus about 1 percent, rounded up to the next 100.
+CORE_BUDGET_BYTES = 64_400
 
 
 async def test_the_core_tool_list_stays_within_its_size_budget(server_factory):
@@ -541,7 +548,7 @@ async def test_a_partly_missing_lifespan_names_only_what_is_missing(client_facto
 
 async def test_the_version_is_the_one_of_the_project_and_a_missing_one_is_named(client_factory, mock_gorelo, server_factory):
     mock_gorelo.on("GET", CLIENTS, paged_envelope([a_client()], total_count=40))
-    assert (await call_tool(server_factory(toolsets={"core"}), "health_check"))["version"] == VERSION == "1.7.0"
+    assert (await call_tool(server_factory(toolsets={"core"}), "health_check"))["version"] == VERSION == "1.7.3"
     async with client_factory() as client:
         result = await meta_module.health_check(
             make_ctx(client, toolsets=["core"], destructive=False, gated_tools=[], spec=type("S", (), {"sha256": "a" * 64})())
@@ -738,7 +745,7 @@ async def test_every_failure_result_carries_the_server_version_and_none_of_the_o
     # the version is local, so a person can read it when Gorelo cannot be reached; the rest of the self-knowledge stays out
     mock_gorelo.on("GET", CLIENTS, response)
     result = await call_tool(server, "health_check")
-    assert result["ok"] is False and result["version"] == VERSION == "1.7.0"
+    assert result["ok"] is False and result["version"] == VERSION == "1.7.3"
     assert not {"toolsets", "destructive", "gated_tools", "spec_sha256", "api", "api_host"} & set(result)
 
 

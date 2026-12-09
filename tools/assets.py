@@ -244,6 +244,16 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 # The path placeholder of get_agent, so that a Gorelo error about the id names agent_id.
 GET_AGENT_FIELD_MAP = {"agent_id": "agentAssetId"}
 AGENT_ID_HELP = "Agent asset UUID: the Id of a list_agents row."
+# list_agent_apps and list_agent_patches (contract 533e6ec8e09e): the path id plus the query names of the two lists.
+AGENT_PAGED_FIELD_MAP = {
+    **GET_AGENT_FIELD_MAP,
+    "query": "Query",
+    "exclude_definition_updates": "ExcludeDefinitionUpdates",
+    "page_size": "PageSize",
+    "cursor": "Cursor",
+}
+AGENT_PAGE_SIZE_HELP = "1-200 (clamped). Asks for a page of that size. Omit both page_size and cursor for the whole list."
+AGENT_CURSOR_HELP = "next_cursor of the previous page; keep agent_id and every filter identical. Asks for a page."
 # What get_agent says when Gorelo answers success with no record. For an unknown agent id Gorelo answers HTTP 200, IsSuccess true
 # and Data null (measured live on 2026-10-24), not the 404 of every other single-record read. The text names the parameter, says
 # what the answer means and where to look next; it is a plain refusal of a read, so it says nothing about a write.
@@ -347,6 +357,81 @@ async def _agent_object(ctx: Context, agent_id: Any, op: str, tool: str) -> dict
     aid = guid("agent_id", agent_id)
     record = await client_of(ctx).get_one(op, path_params={"agentAssetId": aid}, tool=tool)
     return expect_object(record, op, tool=tool)
+
+
+def _agent_query(query: Any) -> Any:
+    """The query text of the app and patch lists: None passes (not given), blank text or a non-string is refused."""
+    if query is None:
+        return None
+    if not isinstance(query, str):
+        raise ValueError(f"query: expected text, got {describe_value(query)}")
+    if not query.strip():
+        raise ValueError("query: must not be empty or whitespace only; omit it to list everything")
+    return query
+
+
+async def _agent_paged_object(
+    ctx: Context, agent_id: Any, op: str, tool: str, filters: dict[str, Any], page_size: Any, cursor: Any
+) -> dict:
+    """GET the apps or patches of one agent ({LastScannedOn, Items}), the whole list or, when page_size or cursor is given, one page.
+
+    Since contract 533e6ec8e09e the two ops are marked paged, which get_one refuses and get_page cannot serve (Data is an
+    object that holds Items, not a list), so this goes through request() like get_agent and reads the envelope itself.
+    Nothing is sent for PageSize or Cursor unless the caller gave one, so the default call is the old one and the whole
+    list comes back. A page adds has_more, next_cursor, total_count and page_size to Gorelo's object (LastScannedOn and
+    Items stay as sent); the cursors come from DataContext.Pagination."""
+    aid = guid("agent_id", agent_id)
+    token = non_empty("cursor", cursor)
+    if token is not None and not isinstance(token, str):
+        raise ValueError(f"cursor: expected the next_cursor text of the previous call, got {describe_value(token)}")
+    size = None if page_size is None else clamp_page_size(positive_id("page_size", page_size))
+    query = dict(filters)
+    if size is not None:
+        query["PageSize"] = size
+    if token is not None:
+        query["Cursor"] = token.strip()
+    answer = await client_of(ctx).request(op, path_params={"agentAssetId": aid}, query=query, tool=tool)
+    data = answer.get("Data")
+    if data is None:
+        raise GoreloAPIError(
+            f"{op}: Gorelo reported success but Data is null; refusing to guess", status=200, op_key=op, kind="shape"
+        )
+    record = expect_object(data, op, tool=tool)
+    if size is None and token is None:
+        return record
+    pagination = _pagination_of(answer, record, op)
+    result = dict(record)
+    result["has_more"] = pagination["has_more"]
+    result["next_cursor"] = pagination["next_cursor"]
+    result["total_count"] = pagination["total_count"]
+    result["page_size"] = size
+    return result
+
+
+def _pagination_of(answer: Mapping[str, Any], record: Mapping[str, Any], op: str) -> dict[str, Any]:
+    """DataContext.Pagination of a page as {has_more, next_cursor, total_count}; a shape error when it cannot be trusted."""
+
+    def bad(detail: str) -> GoreloAPIError:
+        return GoreloAPIError(f"{op}: {detail}; refusing to guess", status=200, op_key=op, kind="shape")
+
+    context = answer.get("DataContext")
+    pagination = context.get("Pagination") if isinstance(context, Mapping) else None
+    if pagination is None:
+        if record.get("Items"):
+            raise bad("a page came back without DataContext.Pagination, so it cannot be told whether more rows exist")
+        return {"has_more": False, "next_cursor": None, "total_count": None}
+    if not isinstance(pagination, Mapping):
+        raise bad(f"DataContext.Pagination is {describe_value(pagination)}, expected an object")
+    more, nxt, total = pagination.get("HasMore"), pagination.get("NextCursor"), pagination.get("TotalCount")
+    if not isinstance(more, bool):
+        raise bad("Pagination.HasMore is missing or not a boolean")
+    if nxt is not None and not isinstance(nxt, str):
+        raise bad("Pagination.NextCursor is not a string")
+    if more and not nxt:
+        raise bad("Gorelo says HasMore is true but sent no NextCursor")
+    if total is not None and (isinstance(total, bool) or not isinstance(total, int)):
+        raise bad("Pagination.TotalCount is not an integer")
+    return {"has_more": more, "next_cursor": nxt or None, "total_count": total}
 
 
 @gorelo_tool(toolset="core", kind="read", ops=[LIST_AGENTS_OP], field_map=AGENT_LIST_FIELD_MAP)
@@ -659,15 +744,20 @@ async def update_agent(
     return _written_row(row, aid, noun="agent", reader="get_agent")
 
 
-@gorelo_tool(toolset="core", kind="read", ops=[APPS_OP], field_map=GET_AGENT_FIELD_MAP)
+@gorelo_tool(toolset="core", kind="read", ops=[APPS_OP], field_map=AGENT_PAGED_FIELD_MAP)
 async def list_agent_apps(
     ctx: Context,
     agent_id: Annotated[str, Field(description=AGENT_ID_HELP)],
+    query: Annotated[str | None, Field(description="Narrow the list to apps matching this text (whole list or one page).")] = None,
+    page_size: Annotated[StrictId | None, Field(description=AGENT_PAGE_SIZE_HELP)] = None,
+    cursor: Annotated[str | None, Field(description=AGENT_CURSOR_HELP)] = None,
 ) -> dict:
-    """List the apps installed on one agent, from its last scan; returns {LastScannedOn, Items}. Not paged.
-    LastScannedOn is null and Items empty when the agent never reported.
+    """List the apps installed on one agent, from its last scan; returns {LastScannedOn, Items}. The whole list unless page_size or cursor is given.
+    LastScannedOn is null and Items empty when the agent never reported. With page_size or cursor Items is one page and the result adds has_more, next_cursor, total_count, page_size: pass next_cursor as cursor with the SAME filters (agent_id, query) until has_more is false.
     """
-    return await _agent_object(ctx, agent_id, APPS_OP, "list_agent_apps")
+    return await _agent_paged_object(
+        ctx, agent_id, APPS_OP, "list_agent_apps", {"Query": _agent_query(query)}, page_size, cursor
+    )
 
 
 @gorelo_tool(toolset="core", kind="read", ops=[HARDWARE_OP], field_map=GET_AGENT_FIELD_MAP)
@@ -681,15 +771,25 @@ async def get_agent_hardware(
     return await _agent_object(ctx, agent_id, HARDWARE_OP, "get_agent_hardware")
 
 
-@gorelo_tool(toolset="core", kind="read", ops=[PATCHES_OP], field_map=GET_AGENT_FIELD_MAP)
+@gorelo_tool(toolset="core", kind="read", ops=[PATCHES_OP], field_map=AGENT_PAGED_FIELD_MAP)
 async def list_agent_patches(
     ctx: Context,
     agent_id: Annotated[str, Field(description=AGENT_ID_HELP)],
+    query: Annotated[str | None, Field(description="Narrow the list to patches matching this text (whole list or one page).")] = None,
+    exclude_definition_updates: Annotated[
+        StrictBool | None,
+        Field(description="true leaves out antivirus definition updates, which can be most of a device's rows. Omit to keep them."),
+    ] = None,
+    page_size: Annotated[StrictId | None, Field(description=AGENT_PAGE_SIZE_HELP)] = None,
+    cursor: Annotated[str | None, Field(description=AGENT_CURSOR_HELP)] = None,
 ) -> dict:
-    """List the patches installed on one agent, newest first (Windows and macOS); returns {LastScannedOn, Items}. Not paged.
-    For pending updates use list_agent_available_updates.
+    """List the patches installed on one agent, newest first (Windows and macOS); returns {LastScannedOn, Items}. The whole list unless page_size or cursor is given.
+    With page_size or cursor Items is one page and the result adds has_more, next_cursor, total_count, page_size: pass next_cursor as cursor with the SAME filters (agent_id, query, exclude_definition_updates) until has_more is false. For pending updates use list_agent_available_updates.
     """
-    return await _agent_object(ctx, agent_id, PATCHES_OP, "list_agent_patches")
+    return await _agent_paged_object(
+        ctx, agent_id, PATCHES_OP, "list_agent_patches",
+        {"Query": _agent_query(query), "ExcludeDefinitionUpdates": exclude_definition_updates}, page_size, cursor,
+    )
 
 
 @gorelo_tool(toolset="core", kind="read", ops=[AVAILABLE_OP], field_map=GET_AGENT_FIELD_MAP)

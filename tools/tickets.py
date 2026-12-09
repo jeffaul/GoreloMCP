@@ -728,7 +728,7 @@ async def list_tickets(
     """List one page of tickets, newest update first unless sorted. Returns items plus count, total_count, has_more,
     next_cursor.
 
-    Notable fields: IsWaitingOnThem (renamed from IsAwaitingClient), Sla.FirstResponse.ElapsedBusinessMinutes,
+    Notable fields: IsWaitingOnThem ("Waiting on them", was IsAwaitingClient), Sla.FirstResponse.ElapsedBusinessMinutes,
     ChecklistSummary, ContactId (null without a primary contact). Description, time and billing are only in get_ticket.
     Sla: PolicyId (list_sla_policies), FirstResponse {Status, DueOn, AtRiskOn, RespondedOn, TargetBusinessMinutes},
     Resolution; a status is 1 NotApplicable, 2 Pending, 3 Met, 4 Breached.
@@ -818,9 +818,9 @@ async def search_tickets(
     closed_before: Annotated[str | None, Field(description="Closed before (ISO 8601); never-closed tickets are left out")] = None,
     unassigned_only: Annotated[bool, Field(description="True: only tickets with no lead assignee")] = False,
     awaiting_client: Annotated[
-        bool | None, Field(description="True: waiting on the client; false: not; omit: both")
+        bool | None, Field(description="True: waiting on the client (IsWaitingOnThem; the app label \"Waiting on them\"); false: not; omit: both")
     ] = None,
-    unread_only: Annotated[bool, Field(description="True: only unread tickets")] = False,
+    unread_only: Annotated[bool, Field(description="True: only tickets with IsUnread true. Gorelo's 2026-11-13 notes rename the app label Unread to \"Waiting on us\" (not measured)")] = False,
     exclude_closed: Annotated[
         bool,
         Field(
@@ -1081,7 +1081,10 @@ async def create_ticket(
         str | None, Field(description="Imported close date; needs created_on and a closed status_id")
     ] = None,
     created_by_name: Annotated[str | None, Field(description="Creator name when no contact is resolved")] = None,
-    is_unread: Annotated[bool | None, Field(description="false creates it read (default unread); not true if backdated")] = None,
+    is_unread: Annotated[bool | None, Field(
+            description="false creates it read (default unread); not true if backdated. Unread with contact_id also starts the "
+            "account's \"Ticket is unread\" automation rules."
+        )] = None,
     send_created_email: Annotated[
         StrictBool,
         Field(
@@ -1249,7 +1252,8 @@ async def update_ticket(
         StrictId | None,
         Field(
             description=(
-                "Move to this client (list_clients); resets contact, CCs, billing; unlinks assets, uptime checks"
+                "Move to this client (list_clients); resets contact, CCs, billing; unlinks assets, uptime checks. "
+                "409 if Closed (reopen in a separate call first) or a charge draws on the old client's Gorelo inventory (change it there)."
             )
         ),
     ] = None,

@@ -3460,8 +3460,8 @@ async def test_a_rejected_tool_call_logs_nothing_through_fastmcp_while_the_logge
             return {}
 
         assert (await call_tool_raw(server, "needs_a_number", {"value": "x"})).is_error
-        assert handler.records == []  # no Rich traceback was rendered for it
-        logger.setLevel(logging.ERROR)  # the control: the same call does log once the test lowers the level
+        assert handler.records == []  # nothing is rendered for it while the loggers are quiet
+        logger.setLevel(logging.WARNING)  # the control: FastMCP 3.4 logs a rejected call at WARNING, so it logs once the test lowers the level
         assert (await call_tool_raw(server, "needs_a_number", {"value": "x"})).is_error
         assert handler.records, "FastMCP logged nothing about a rejected call: this test no longer proves anything"
     finally:
